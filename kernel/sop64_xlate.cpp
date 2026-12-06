@@ -161,18 +161,25 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
 	if (aX.iSections == KMaxSections)
 		return NULL;
 	DCodeSeg::Wait();
-	DCodeSeg* cs = Kern::CodeSegFromAddress(aGuest, aP);
+	// the kernel sees a 32-bit process's memory at KSop64AliasBase + x (kern_priv.h): code segments, user copies
+	DCodeSeg* cs = Kern::CodeSegFromAddress(KSop64AliasBase + aGuest, aP);
 	const TUint32 base = cs ? (TUint32)cs->iRunAddress : 0, size = cs ? cs->iSize : 0;
 	DCodeSeg::Signal();
 	if (!cs || !size)
+		{
+		Kern::Printf("[sop64] no code segment at %08x", aGuest);
 		return NULL;
+		}
 	const TUint32 words = size / 4;
 	// the guest text (read in this process: the current one), then the translator's arena
 	const TInt arenaBytes = (TInt)words * 64 + 65536;
 	TUint8* buf = (TUint8*)Kern::Alloc(4 * words + arenaBytes);
 	if (!buf)
+		{
+		Kern::Printf("[sop64] no memory to translate %08x+%x", base, size);
 		return NULL;
-	kumemget(buf, (const TAny*)(TLinAddr)base, 4 * words);
+		}
+	kumemget(buf, (const TAny*)(KSop64AliasBase + base), 4 * words);
 	sop64::XlateOut out;
 	out.trap = &Trap;
 	const TInt r = sop64::TranslateA32Raw((const uint32_t*)buf, words, base, buf + 4 * words, arenaBytes, out);
@@ -249,6 +256,7 @@ extern "C" TInt Sop64XlateThreadEntry(DThread* aT, TUint32 aGuestPc, TUint32 /*a
 		const TInt caps = ReadMode(KSop64CapsKey, KSop64CapNative);
 		x = Find(p, ETrue);
 		x->iTranslated = mode == KSop64ModeTranslate || (mode == KSop64ModeAuto && !(caps & KSop64CapNative));
+		Kern::Printf("[sop64] %O: mode %d caps %d -> %s", p, mode, caps, x->iTranslated ? "translated" : "native AArch32");
 		if (x->iTranslated && CreateChunk(*x, p) != KErrNone)
 			{
 			Kern::Printf("[sop64] no translation chunk: native AArch32");
@@ -259,6 +267,8 @@ extern "C" TInt Sop64XlateThreadEntry(DThread* aT, TUint32 aGuestPc, TUint32 /*a
 	if (x->iTranslated)
 		{
 		const TLinAddr h = HostOf(*x, p, aGuestPc);
+		if (!h)
+			Kern::Printf("[sop64] no translation for the entry point %08x", aGuestPc);
 		if (h)
 			{
 			*aHostPc = h;
