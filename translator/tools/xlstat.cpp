@@ -60,6 +60,7 @@ int main(int argc, char** argv)
 			kind[i] = cur;
 			}
 		const sop64::XlateResult r = sop64::TranslateA32(w.data(), w.size(), c.addr);
+		if (r.code.empty()) { printf("%s: %s\n", argv[f], r.error.c_str()); continue; }
 		std::map<std::string, size_t> why;
 		for (const auto& t : r.traps)
 			{

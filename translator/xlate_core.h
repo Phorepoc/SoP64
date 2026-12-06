@@ -26,7 +26,7 @@ struct XlateOut
 	};
 
 // Translates the A32 code section at guest address aBase (aCount words). 0 = done; -1 = the arena was too small
-// (about 200 bytes per guest word is enough).
+// (24 bytes per guest word of bookkeeping, the rest is code: 64 bytes per guest word is ample for real code).
 int TranslateA32Raw(const uint32_t* aWords, size_t aCount, uint32_t aBase, void* aArena, size_t aArenaBytes, XlateOut& aOut);
 
 } // namespace sop64

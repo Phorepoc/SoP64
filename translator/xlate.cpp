@@ -762,10 +762,11 @@ void Translator::Vfp(uint32_t w)
 
 int Translator::Run(Arena& aArena, XlateOut& aOut)
 	{
-	// sizes: at most ~40 host words per guest word (VLDM of 16 singles is the longest), the stubs, the table
-	e.c.Init(aArena, iN * 40 + 64);
+	// the bookkeeping first, then the code gets the rest of the arena (typical code is ~3 host words per guest word,
+	// the worst single instruction ~40): a small arena fails cleanly (-1) and the caller retries with a bigger one
 	iHostAt.Init(aArena, iN);
 	iFix.Init(aArena, iN);
+	e.c.Init(aArena, aArena.left / sizeof(uint32_t) - 4);
 	aOut.untranslated = 0; aOut.error = 0; aOut.errorAt = 0;
 	Stubs();
 	for (size_t i = 0; i < iN; i++)

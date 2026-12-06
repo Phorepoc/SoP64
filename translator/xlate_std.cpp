@@ -9,7 +9,7 @@ namespace sop64 {
 XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase)
 	{
 	XlateResult r;
-	std::vector<unsigned char> arena(aCount * 256 + 65536);
+	std::vector<unsigned char> arena(aCount * 64 + 65536);
 	XlateOut o;
 	o.trap = [](void* a, uint32_t pc, const char* why) { ((XlateResult*)a)->traps.push_back({pc, why}); };
 	o.trapArg = &r;
