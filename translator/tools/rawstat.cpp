@@ -33,6 +33,13 @@ int main(int argc, char** argv)
 		printf("%s: %zu units, %zu host words, %zu traps%s%s\n", thumb ? "Thumb" : "A32", d.size() / (thumb ? 2 : 4),
 			r.code.size(), r.untranslated, r.error == "arena too small" ? " (ARENA)" : "", "");
 		for (auto& w : why) printf("  %8zu  %s (first at %08x)\n", w.second, w.first.c_str(), at[w.first]);
+		if (argc > 3)		// a host byte offset (a fault): the guest unit whose host code holds it
+			{
+			const uint32_t off = (uint32_t)strtoul(argv[3], 0, 16);
+			size_t best = 0;
+			for (size_t i = 0; i < r.entry.size(); i++) if (r.entry[i] <= off && r.entry[i] >= r.entry[best]) best = i;
+			printf("  host +%x = guest %08x (unit %zu at host +%x)\n", off, base + (uint32_t)best * (thumb ? 2 : 4), best, r.entry[best]);
+			}
 		}
 	return 0;
 	}
