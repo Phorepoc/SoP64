@@ -11,6 +11,8 @@
 namespace sop64 {
 namespace {
 
+// the AArch64 svc immediate of a translated A32 svc (its exec number in w16): the kernel hands it to the 32-bit exec path
+const uint32_t KSvcMarker = 0x5A64;
 const unsigned XS0 = 16, XS1 = 17, XS2 = 15, ZR = 31;	// scratch registers (x15: guest r15 is never in a register); the zero register
 
 struct Fail { std::string why; };
@@ -437,7 +439,12 @@ void Translator::One(uint32_t w)
 	else if (((w >> 26) & 3) == 0) DataProc(w);
 	else if (((w >> 26) & 3) == 1) LoadStore(w);
 	else if (((w >> 25) & 7) == 4) BlockTransfer(w);
-	else Bad("coprocessor / SVC (a later rung)");
+	else if (((w >> 24) & 0xF) == 0xF)					// SVC #imm24: the exec bridge (docs/design.md)
+		{
+		e.Const(XS0, w & 0xFFFFFFu);
+		e.Put(0xD4000001u | (KSvcMarker << 5));				// svc #KSvcMarker
+		}
+	else Bad("coprocessor (VFP: a later rung)");
 	if (cond != 14)
 		{
 		const int32_t rel = (int32_t)(e.Here() - skip);
