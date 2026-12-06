@@ -21,6 +21,20 @@ benchmarking the two paths against each other and for diagnosing an SoC that beh
   descriptor handling in `core`.
 - Translation: not started.
 
+## Building
+
+`recipes/prepare.sh` makes the 32-bit library set for a 64-bit image: every DLL of the 32-bit ARM build (the published
+`core-arm` layer at the core commit the image pins, or a local build's `arm` directory with `SOP64_ARM=`), turned into
+RAM-loadable images by `tools/bin32.py`, plus the 32-bit shell. It writes `build/sop64/rom.args`, which a board's 64-bit
+image recipe passes to the ROM file list (pdk `p64romfiles.sh`, `P64_EXTRA_ARGS`). A board lists this repository in its
+64-bit board file to get it.
+
+## Developer options
+
+On an SoC that runs AArch32 natively, the developer menu shows **32-bit apps**: Auto, Native or Translate. The choice
+applies to apps started afterwards and survives a reboot. A mode the SoC cannot serve makes the loader refuse the app
+with a line on the debug port rather than start it.
+
 ## Layout
 
 This repository holds the SoP64 components that are not part of the kernel or the core OS: the translator, the
