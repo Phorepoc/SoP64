@@ -8,7 +8,7 @@ Two execution paths:
 - **Native AArch32**: on SoCs whose cores still run AArch32 at EL0 (for example the Allwinner A64 in the PinePhone), the
   app's own code runs directly on the CPU. The 64-bit kernel converts only at the boundary: executive calls, descriptors,
   IPC payloads and HAL structures that hold pointers.
-- **Translation**: on SoCs without AArch32 (current Snapdragon and other ARMv9 parts), AArch32 code is translated to A64.
+- **Translation**: on SoCs without AArch32 (current Snapdragon and other ARMv9 parts), AArch32 code is translated to AArch64 (ARMv8-A and later).
   This is the main path for most phones; native AArch32 is the fast path where it exists.
 
 On devices that support both, Developer options select **Auto**, **Native** or **Translate** per device, for
