@@ -1,7 +1,7 @@
 // Copyright The Phorepoc Authors
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 
-// xlate.h -- SoP64's AArch32 -> AArch64 translator, rung 2: one A32 code section at a time.
+// xlate.h -- SoP64's AArch32 -> AArch64 translator, rung 3: one A32 code section at a time.
 //
 // The guest's registers live in the host's: r0-r14 in w0-w14 (writes to a w register clear the upper half, so every
 // guest value is also a valid zero-extended 64-bit address -- a 32-bit process's memory is the low 4 GB, guest address
@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sop64 {
@@ -29,6 +30,7 @@ struct XlateResult
 	size_t untranslated = 0;		// words that became traps (brk #i): literal pools, later rungs' instructions
 	std::string error;			// the first of them: why
 	uint32_t errorAt = 0;			// ... and its guest address
+	std::vector<std::pair<uint32_t, std::string>> traps;	// every trap: guest address, why
 	};
 
 // Translates the A32 code section at guest address aBase (aCount words). Entry: br to code + entry[i] with x30 = the

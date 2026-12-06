@@ -19,3 +19,10 @@ unsigned f_sw(unsigned k, unsigned x)
 	case 4: return ~x; case 5: return x - 0x0BADF00Du; case 6: return x | 0x80000001u; default: return 0xDEADBEEFu; }
 	}
 unsigned f_div(unsigned a, unsigned b) { unsigned q = 0; while (a >= b && b) { a -= b; q++; } return q; }
+/* rung 3: long multiplies, LDRD/STRD, register-shifted operands, CLZ */
+unsigned f_mul64(unsigned a, unsigned b) { unsigned long long p = (unsigned long long)a * b; return (unsigned)(p >> 32) ^ (unsigned)p; }
+int f_smul64(int a, int b) { long long p = (long long)a * b; return (int)(p >> 32) + (int)p; }
+unsigned f_mac64(unsigned a, unsigned b, unsigned c) { unsigned long long s = 0x123456789ull; s += (unsigned long long)a * b; s += (unsigned long long)c * c; return (unsigned)(s >> 7); }
+unsigned f_ll(const unsigned long long* p, unsigned n) { unsigned long long s = 0; for (unsigned i = 0; i < n; i++) s += p[i] ^ (s << 1); return (unsigned)s ^ (unsigned)(s >> 32); }
+unsigned f_vsh(unsigned a, unsigned s, unsigned b) { return (a << (s & 31)) + (b >> (s & 31)) + ((int)a >> (s & 31)) + (a << s); }
+unsigned f_clz(unsigned a) { return a ? __builtin_clz(a) : 32; }

@@ -11,7 +11,7 @@
 namespace sop64 {
 namespace {
 
-const unsigned XS0 = 16, XS1 = 17, ZR = 31;	// scratch registers; the zero register
+const unsigned XS0 = 16, XS1 = 17, XS2 = 15, ZR = 31;	// scratch registers (x15: guest r15 is never in a register); the zero register
 
 struct Fail { std::string why; };
 
@@ -113,7 +113,24 @@ unsigned Translator::Op2(uint32_t w, bool flagsLogical, bool& carryDone)
 		e.Const(XS0, v);
 		return XS0;
 		}
-	if (w & (1u << 4)) Bad("register-shifted register operand");
+	if (w & (1u << 4))
+		{
+		// shift by Rs[7:0]: LSL/LSR by 32 or more = 0, ASR = the sign, ROR = by Rs[4:0]. The amount is clamped
+		// without flags: Rs[7:5] != 0 -> 63 (the 64-bit shift of the zero- or sign-extended value then gives A32's result)
+		if (flagsLogical) Bad("register-shifted register operand with S (logical)");
+		const unsigned m = R(w & 0xF), rs = R((w >> 8) & 0xF), type = (w >> 5) & 3;
+		if (type == 3) { e.Put(0x1AC02C00u | (rs << 16) | (m << 5) | XS0); return XS0; }		// rorv w16, wm, ws
+		e.Put(0x12001C00u | (rs << 5) | XS2);					// and w15, ws, #0xff
+		e.Put(0x53000000u | (5u << 16) | (31u << 10) | (XS2 << 5) | XS0);	// lsr w16, w15, #5
+		e.AddSubReg(true, false, XS0, ZR, XS0, 0, 0);				// neg w16, w16
+		e.Put(0x53000000u | (26u << 16) | (31u << 10) | (XS0 << 5) | XS0);	// lsr w16, w16, #26 (0 or 63)
+		e.Put(0x12001000u | (XS2 << 5) | XS2);					// and w15, w15, #31
+		e.Logical(1, false, XS2, XS2, XS0, 0, 0);				// orr w15, w15, w16
+		if (type == 2) { e.Put(0x93407C00u | (m << 5) | XS0); e.Put(0x9AC02800u | (XS2 << 16) | (XS0 << 5) | XS0); }	// sxtw; asrv
+		else e.Put((type == 0 ? 0x9AC02000u : 0x9AC02400u) | (XS2 << 16) | (m << 5) | XS0);	// lslv / lsrv x16, xm, x15
+		e.Logical(1, false, XS0, ZR, XS0, 0, 0);				// w16 = the low half (upper cleared)
+		return XS0;
+		}
 	const unsigned m = w & 0xF, type = (w >> 5) & 3;
 	unsigned amt = (w >> 7) & 0x1F;
 	if (m == 15)
@@ -122,7 +139,15 @@ unsigned Translator::Op2(uint32_t w, bool flagsLogical, bool& carryDone)
 		e.Const(XS0, iPc + 8);
 		return XS0;
 		}
-	if (type == 3 && amt == 0) Bad("RRX");
+	if (type == 3 && amt == 0)
+		{
+		// RRX: C:Rm >> 1
+		if (flagsLogical) Bad("RRX with S (logical)");
+		e.MrsNzcv(XS0);
+		e.Put(0x53000000u | (29u << 16) | (29u << 10) | (XS0 << 5) | XS0);	// ubfx w16, w16, #29, #1
+		e.Put(0x13800000u | (m << 16) | (1u << 10) | (XS0 << 5) | XS0);		// extr w16, w16, wm, #1
+		return XS0;
+		}
 	if ((type == 1 || type == 2) && amt == 0) amt = 32;			// LSR/ASR #32
 	if (flagsLogical && !(type == 0 && amt == 0))
 		{
@@ -275,9 +300,17 @@ void Translator::LoadStoreExtra(uint32_t w)
 	const bool p = (w >> 24) & 1, u = (w >> 23) & 1, i = (w >> 22) & 1, wb = (w >> 21) & 1, l = (w >> 20) & 1;
 	const unsigned n = (w >> 16) & 0xF, t = R((w >> 12) & 0xF), sh = (w >> 5) & 3;
 	uint32_t kind;
+	bool dual = false;
 	if (l) kind = sh == 1 ? AA64_LDRH : sh == 2 ? AA64_LDRSB : AA64_LDRSH;
 	else if (sh == 1) kind = AA64_STRH;
-	else Bad("LDRD/STRD");
+	else
+		{
+		// LDRD (sh 2) / STRD (sh 3): Rt, Rt+1 -> ldp / stp
+		if (t & 1 || t == 14) Bad("LDRD/STRD with an odd or lr pair");
+		dual = true; kind = sh == 2 ? 0x29400000u : 0x29000000u;
+		kind |= (t + 1) << 10;
+		if (sh == 2 && (n == t || n == t + 1) && (!p || wb)) Bad("LDRD writing back its own base");
+		}
 	if (!p && wb) Bad("unprivileged halfword access");
 	const bool writeback = !p || wb;
 	if (n == 15)
@@ -288,6 +321,7 @@ void Translator::LoadStoreExtra(uint32_t w)
 		e.Mem(kind, t, XS1);
 		return;
 		}
+	(void)dual;
 	if (i) e.AddSubImm(!u, false, XS1, n, ((w >> 4) & 0xF0) | (w & 0xF));
 	else e.AddSubReg(!u, false, XS1, n, R(w & 0xF), 0, 0);
 	if (!p) e.Logical(1, false, XS0, ZR, n, 0, 0);
@@ -304,7 +338,7 @@ void Translator::BlockTransfer(uint32_t w)
 	if (!list) Bad("empty register list");
 	unsigned cnt = 0;
 	for (unsigned r = 0; r < 16; r++) cnt += (list >> r) & 1;
-	if (!l && (list & 0x8000)) Bad("STM of pc");
+	if (!l && (list & 0x8000)) e.Const(XS0, iPc + 8);		// STM of pc stores pc + 8 (ARMv5 and later)
 	// start = IA: Rn, IB: Rn + 4, DA: Rn - 4n + 4, DB: Rn - 4n
 	int32_t start = u ? (p ? 4 : 0) : (p ? -(int32_t)(4 * cnt) : -(int32_t)(4 * cnt) + 4);
 	if (start >= 0) e.AddSubImm(false, false, XS1, n, (uint32_t)start);
@@ -328,7 +362,11 @@ void Translator::BlockTransfer(uint32_t w)
 void Translator::One(uint32_t w)
 	{
 	const unsigned cond = w >> 28;
-	if (cond == 0xF) Bad("unconditional instruction space");
+	if (cond == 0xF)
+		{
+		if ((w & 0xFD70F000u) == 0xF550F000u) return;			// PLD: a hint, nothing to do
+		Bad("unconditional instruction space");
+		}
 	// B / BL
 	if (((w >> 25) & 7) == 5)
 		{
@@ -367,11 +405,39 @@ void Translator::One(uint32_t w)
 		e.Madd(d, m, sreg, acc ? a : ZR);
 		if (s) FixLogicalFlags(d);
 		}
+	else if ((w & 0x0F8000F0u) == 0x00800090u)				// UMULL / UMLAL / SMULL / SMLAL
+		{
+		const unsigned hi = R((w >> 16) & 0xF), lo = R((w >> 12) & 0xF), sreg = R((w >> 8) & 0xF), m = R(w & 0xF);
+		const bool sgn = (w >> 22) & 1, acc = (w >> 21) & 1;
+		if ((w >> 20) & 1) Bad("long multiply with S");
+		e.Put((sgn ? 0x9B200000u : 0x9BA00000u) | (sreg << 16) | (ZR << 10) | (m << 5) | XS0);	// [su]mull x16, wm, ws
+		if (acc)
+			{
+			e.Logical(1, false, XS2, ZR, lo, 0, 0);					// w15 = lo (upper cleared)
+			e.Put(0xB3400000u | (32u << 16) | (31u << 10) | (hi << 5) | XS2);	// bfi x15, xhi, #32, #32
+			e.Put(0x8B000000u | (XS2 << 16) | (XS0 << 5) | XS0);			// add x16, x16, x15
+			}
+		e.Logical(1, false, lo, ZR, XS0, 0, 0);					// lo = w16
+		e.Put(0xD3400000u | (32u << 16) | (63u << 10) | (XS0 << 5) | hi);	// lsr xhi, x16, #32
+		}
+	else if ((w & 0x0FFF0FF0u) == 0x016F0F10u)				// CLZ
+		e.Put(0x5AC01000u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));
+	else if ((w & 0x0FBF0FFFu) == 0x010F0000u)				// MRS rd, cpsr (NZCV + user mode)
+		{
+		if (w & (1u << 22)) Bad("MRS of SPSR");
+		e.MrsNzcv(XS0);
+		e.Put(0x32000000u | (28u << 16) | (0u << 10) | (XS0 << 5) | R((w >> 12) & 0xF));	// orr wd, w16, #0x10
+		}
+	else if ((w & 0x0FFFFFF0u) == 0x0128F000u)				// MSR cpsr_f, rm
+		{
+		e.Put(0x12040C00u | (R(w & 0xF) << 5) | XS0);				// and w16, wm, #0xF0000000
+		e.MsrNzcv(XS0);
+		}
 	else if ((w & 0x0E000090u) == 0x00000090u && ((w >> 5) & 3)) LoadStoreExtra(w);
 	else if (((w >> 26) & 3) == 0) DataProc(w);
 	else if (((w >> 26) & 3) == 1) LoadStore(w);
 	else if (((w >> 25) & 7) == 4) BlockTransfer(w);
-	else Bad("coprocessor / SVC (rung 2)");
+	else Bad("coprocessor / SVC (a later rung)");
 	if (cond != 14)
 		{
 		const int32_t rel = (int32_t)(e.Here() - skip);
@@ -424,6 +490,7 @@ XlateResult Translator::Run()
 			e.Put(0xD4200000u | ((i & 0xFFFF) << 5));			// brk #<word index>
 			if (res.error.empty()) { res.error = f.why; res.errorAt = iPc; }
 			res.untranslated++;
+			res.traps.push_back({iPc, f.why});
 			}
 		}
 	(void)start;
