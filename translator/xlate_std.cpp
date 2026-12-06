@@ -11,11 +11,19 @@ namespace {
 template <class F> XlateResult Translate(size_t aCount, size_t aArenaBytes, F aRaw)
 	{
 	XlateResult r;
-	std::vector<unsigned char> arena(aArenaBytes);
+	std::vector<unsigned char> arena;
 	XlateOut o;
-	o.trap = [](void* a, uint32_t pc, const char* why) { ((XlateResult*)a)->traps.push_back({pc, why}); };
-	o.trapArg = &r;
-	if (aRaw(arena.data(), arena.size(), o) != 0)
+	int k = -1;
+	for (int attempt = 0; attempt < 4 && k != 0; attempt++, aArenaBytes *= 2)	// -1: again with twice the arena
+		{
+		arena.assign(aArenaBytes, 0);
+		r.traps.clear();
+		o = XlateOut();
+		o.trap = [](void* a, uint32_t pc, const char* why) { ((XlateResult*)a)->traps.push_back({pc, why}); };
+		o.trapArg = &r;
+		k = aRaw(arena.data(), arena.size(), o);
+		}
+	if (k != 0)
 		{
 		r.error = "arena too small";
 		return r;

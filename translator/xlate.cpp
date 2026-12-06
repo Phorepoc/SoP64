@@ -83,7 +83,7 @@ private:
 	bool iThumb; uint32_t iUnit;			// a Thumb section: one entry per halfword
 	Emitter e;
 	Vec<size_t> iHostAt;				// guest instruction index -> host instruction index
-	struct Fix { size_t at; uint32_t target; bool cond; };
+	struct Fix { uint32_t at; uint32_t target; bool cond; };	// 12 bytes: a Thumb section reserves two per halfword
 	Vec<Fix> iFix;
 	uint32_t iPc = 0;					// the current instruction's guest address
 	// an instruction that cannot be translated: back to Run's per-word handler (no exceptions in the runtime)
@@ -467,7 +467,7 @@ void Translator::One(uint32_t w)
 		const bool link = (w >> 24) & 1, inside = !iThumb && Inside(target);
 		if (!link && inside)
 			{
-			iFix.push_back({e.Here(), target, cond != 14});
+			iFix.push_back({(uint32_t)e.Here(), target, cond != 14});
 			e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
 			return;
 			}
@@ -475,7 +475,7 @@ void Translator::One(uint32_t w)
 		size_t skip = 0;
 		if (cond != 14) { skip = e.Here(); e.Put(0x54000000u | (cond ^ 1)); }
 		if (link) e.Const(14, iPc + 4);
-		if (inside) { iFix.push_back({e.Here(), target, false}); e.Put(0x14000000u); }
+		if (inside) { iFix.push_back({(uint32_t)e.Here(), target, false}); e.Put(0x14000000u); }
 		else { e.Const(XS0, target); BranchTo(iExit); }
 		if (cond != 14) e.c[skip] |= ((uint32_t)(e.Here() - skip) & 0x7FFFF) << 5;
 		return;
@@ -835,14 +835,14 @@ void Translator::ThumbBranch(uint32_t target, unsigned cond, bool link, bool toA
 	const bool inside = !toArm && Inside(target);
 	if (!link && inside)
 		{
-		iFix.push_back({e.Here(), target, cond != 14});
+		iFix.push_back({(uint32_t)e.Here(), target, cond != 14});
 		e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
 		return;
 		}
 	size_t skip = 0;
 	if (cond != 14) { skip = e.Here(); e.Put(0x54000000u | (cond ^ 1)); }
 	if (link) e.Const(14, (iPc + 4) | 1);
-	if (inside) { iFix.push_back({e.Here(), target, false}); e.Put(0x14000000u); }
+	if (inside) { iFix.push_back({(uint32_t)e.Here(), target, false}); e.Put(0x14000000u); }
 	else { e.Const(XS0, toArm ? target : target | 1); BranchTo(iExit); }
 	if (cond != 14) e.c[skip] |= ((uint32_t)(e.Here() - skip) & 0x7FFFF) << 5;
 	}
@@ -987,7 +987,7 @@ unsigned Translator::ThumbOne(uint32_t h, uint32_t h2)
 			{
 			const uint32_t target = iPc + 4 + ((((h >> 9) & 1) << 6) | (((h >> 3) & 0x1F) << 1));
 			const uint32_t op = (h & 0x800) ? 0x35000000u : 0x34000000u;
-			if (Inside(target)) { iFix.push_back({e.Here(), target, true}); e.Put(op | d); }
+			if (Inside(target)) { iFix.push_back({(uint32_t)e.Here(), target, true}); e.Put(op | d); }
 			else
 				{
 				const size_t skip = e.Here(); e.Put((op ^ 0x01000000u) | d);	// the opposite: past the exit
@@ -1054,7 +1054,7 @@ int Translator::Run(Arena& aArena, XlateOut& aOut)
 			else if (ThumbOne(iH[i], i + 1 < iN ? iH[i + 1] : 0) == 2)
 				{
 				// a 32-bit instruction: its second halfword has an entry of its own (decoded alone): step over it
-				iFix.push_back({e.Here(), iPc + 4, false});
+				iFix.push_back({(uint32_t)e.Here(), iPc + 4, false});
 				e.Put(0x14000000u);
 				}
 			}
