@@ -305,3 +305,37 @@ extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
 		Kern::Printf("[sop64] translated code went to %08x: no translation", target);
 	return r;
 	}
+
+extern "C" void Sop64XlateTrap(SA64UserFrame* aF, TUint64 aEsr)
+	{
+	DProcess* p = TheCurrentThread->iOwningProcess;
+	const TLinAddr pc = (TLinAddr)aF->iElr;
+	const TUint32 idx = (TUint32)aEsr & 0xffffu;		// brk #<guest word index> (low 16 bits)
+	NKern::ThreadEnterCS();
+	Lock();
+	TProcessXlate* x = Find(p, EFalse);
+	for (TInt i = 0; x && i < x->iSections; i++)
+		{
+		const TSection& s = x->iSection[i];
+		if (pc < s.iHost || pc >= s.iTable)
+			continue;
+		// the word whose host offset is the largest one <= pc among those with this index (mod 64 K)
+		for (TUint32 w = idx; w < s.iWords; w += 0x10000)
+			{
+			TUint32 off = 0, next = 0;
+			kumemget(&off, (const TAny*)(s.iTable + 4 * w), 4);
+			if (w + 1 < s.iWords)
+				kumemget(&next, (const TAny*)(s.iTable + 4 * (w + 1)), 4);
+			else
+				next = (TUint32)(s.iTable - s.iHost);
+			if (pc >= s.iHost + off && pc < s.iHost + next)
+				{
+				TUint32 word = 0;
+				kumemget(&word, (const TAny*)(KSop64AliasBase + s.iGuest + 4 * w), 4);
+				Kern::Printf("[sop64] untranslated word %08x at guest %08x (section %08x +%x)", word, s.iGuest + 4 * w, s.iGuest, 4 * w);
+				}
+			}
+		}
+	Unlock();
+	NKern::ThreadLeaveCS();
+	}
