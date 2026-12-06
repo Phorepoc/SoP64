@@ -586,8 +586,22 @@ void Translator::One(uint32_t w)
 	else
 		{
 		const unsigned cp = (w >> 8) & 0xF;
-		if (cp == 15) Bad((w & 0x0F100010u) == 0x0E100010u ? "cp15 read (MRC p15)" : "cp15 other");
-		if (cp == 10 || cp == 11) Vfp(w);
+		const unsigned rd = (w >> 12) & 0xF, opc2 = (w >> 5) & 7;
+		// the thread ID registers (c13, c0, opc1 0, CRm 0): TPIDRURW = TPIDR_EL0[31:0], TPIDRURO = TPIDRRO_EL0 -- the
+		// same registers an AArch32 thread sees, so a translated and a native thread share one value
+		const bool tid = cp == 15 && (w & 0x0FEF0F1Fu) == 0x0E0D0F10u && rd != 15 && (opc2 == 2 || opc2 == 3);
+		if (tid && (w & 0x00100000u))						// MRC: mrs xd, tpidr(ro)_el0; mov wd, wd
+			{
+			e.Put((opc2 == 2 ? 0xD53BD040u : 0xD53BD060u) | rd);
+			e.Put(0x2A0003E0u | (rd << 16) | rd);
+			}
+		else if (tid && opc2 == 2)						// MCR TPIDRURW: mov w16, wd; msr tpidr_el0, x16
+			{
+			e.Put(0x2A0003E0u | (rd << 16) | XS0);
+			e.Put(0xD51BD040u | XS0);
+			}
+		else if (cp == 15) Bad((w & 0x0F100010u) == 0x0E100010u ? "cp15 read (MRC p15)" : "cp15 other");
+		else if (cp == 10 || cp == 11) Vfp(w);
 		else
 		Bad("coprocessor (other)");
 		}
