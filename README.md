@@ -8,7 +8,7 @@ Two execution paths:
 - **Native AArch32**: on SoCs whose cores still run AArch32 at EL0 (for example Cortex-A53 and Cortex-A72 cores), the
   app's own code runs directly on the CPU. The 64-bit kernel converts only at the boundary: executive calls, descriptors,
   IPC payloads and HAL structures that hold pointers.
-- **Translation**: on SoCs without AArch32 (recent ARMv8.2+ and ARMv9 cores, such as Cortex-A510, A710 and X2), AArch32 code is translated to AArch64 (ARMv8-A and later).
+- **Translation**: on SoCs without AArch32 (AArch64-only cores such as Cortex-X2 and later, Cortex-A715 and later, and Cortex-A520), AArch32 code is translated to AArch64 (ARMv8-A and later).
   This is the main path for most phones; native AArch32 is the fast path where it exists.
 
 On devices that support both, Developer options select **Auto**, **Native** or **Translate** per device, for
