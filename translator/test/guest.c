@@ -26,6 +26,13 @@ unsigned f_mac64(unsigned a, unsigned b, unsigned c) { unsigned long long s = 0x
 unsigned f_ll(const unsigned long long* p, unsigned n) { unsigned long long s = 0; for (unsigned i = 0; i < n; i++) s += p[i] ^ (s << 1); return (unsigned)s ^ (unsigned)(s >> 32); }
 unsigned f_vsh(unsigned a, unsigned s, unsigned b) { return (a << (s & 31)) + (b >> (s & 31)) + ((int)a >> (s & 31)) + (a << s); }
 unsigned f_clz(unsigned a) { return a ? __builtin_clz(a) : 32; }
+/* a Symbian EXE's first instruction ("tst pc, #0": Z set) after a compare: the logical S keeps its carry */
+unsigned f_tstpc(unsigned a)
+	{
+	unsigned r;
+	__asm__ volatile("cmp %1, #5\n\ttst pc, #0\n\tmov %0, #0\n\torreq %0, %0, #1\n\torrcs %0, %0, #2" : "=&r"(r) : "r"(a) : "cc");
+	return r;
+	}
 /* ARMv6/v7 integer forms (built with -march=armv7-a in the v7 pass): movw/movt, bit fields, extends, rev */
 unsigned f_v7(unsigned a, unsigned b)
 	{

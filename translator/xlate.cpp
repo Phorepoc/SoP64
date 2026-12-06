@@ -234,9 +234,12 @@ void Translator::DataProc(uint32_t w)
 		{
 		if (n == 15)
 			{
-			if (fl) Bad("pc as Rn of a logical S instruction");
-			e.Const(XS1, iPc + 8);
-			rn = XS1;
+			// pc reads as a constant; a logical S keeps the guest NZCV in x17 (MrsNzcv), so pc goes to x15 there -- unless
+			// the operand is register-shifted (Op2 uses x15): "tst pc, #0" is every Symbian EXE's first instruction
+			const bool regShift = !(w & (1u << 25)) && (w & 0x10);
+			if (fl && regShift) Bad("pc as Rn of a logical S instruction");
+			rn = fl ? XS2 : XS1;
+			e.Const(rn, iPc + 8);
 			}
 		else rn = n;
 		}
