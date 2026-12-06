@@ -11,3 +11,7 @@ translated code under `qemu-aarch64`, and compares the results.
 
     docker build -t sop64-xlate-test translator/test
     docker run --rm -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh
+
+`xlate.cpp` + `xlate_core.h` is freestanding (no C or C++ library, no exceptions: arena buffers, `__builtin_setjmp` for an
+untranslatable word) -- the form the in-process runtime links. `xlate_std.cpp` + `xlate.h` wrap it in STL results for
+host tools and tests.

@@ -7,6 +7,6 @@ arm-linux-gnueabi-gcc -marm -march=${GUEST_ARCH:-armv7-a} -mfloat-abi=${GUEST_FL
 arm-linux-gnueabi-ld -Ttext=0x20000000 -e 0 $B/guest.o -o $B/guest.elf
 python3 extract.py $B/guest.elf > $B/guest_fns.h
 arm-linux-gnueabi-gcc -marm -march=${GUEST_ARCH:-armv7-a} -mfloat-abi=${GUEST_FLOAT:-softfp} -mfpu=${GUEST_FPU:-vfpv3-d16} -O2 -static -DREF -I$B check.c guest.c -o $B/ref
-aarch64-linux-gnu-g++ -O1 -static -std=c++17 -I.. -I$B -x c++ check.c -x none ../xlate.cpp -o $B/xl
+aarch64-linux-gnu-g++ -O1 -static -std=c++17 -I.. -I$B -x c++ check.c -x none ../xlate.cpp ../xlate_std.cpp -o $B/xl
 qemu-arm $B/ref > $B/ref.txt; qemu-aarch64 $B/xl > $B/xl.txt
 diff $B/ref.txt $B/xl.txt && echo "translator: $(grep -c . $B/ref.txt) results match"

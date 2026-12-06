@@ -4,9 +4,9 @@
 // xlate.cpp -- the rung-1 A32 -> AArch64 translator (see xlate.h for the register and flag model).
 // Basis: the Arm Architecture Reference Manual (A32 encodings, ARMv5/v6; the AArch64 encodings of the instructions
 // emitted). New code (Phorepoc).
-#include "xlate.h"
+#include "xlate_core.h"
 
-#include <map>
+inline void* operator new(size_t, void* p) noexcept { return p; }
 
 namespace sop64 {
 namespace {
@@ -15,14 +15,32 @@ namespace {
 const uint32_t KSvcMarker = 0x5A64;
 const unsigned XS0 = 16, XS1 = 17, XS2 = 15, ZR = 31;	// scratch registers (x15: guest r15 is never in a register); the zero register
 
-struct Fail { std::string why; };
+// a bump arena: every buffer the translator needs comes from the caller's memory (the runtime has no heap of its own)
+struct Arena
+	{
+	unsigned char* p; size_t left;
+	void* Take(size_t n) { n = (n + 15) & ~(size_t)15; if (n > left) return 0; void* r = p; p += n; left -= n; return r; }
+	};
+
+// a fixed-capacity vector from the arena: on overflow it stops growing and remembers that (the result is then refused)
+template <class T> struct Vec
+	{
+	T* d = 0; size_t n = 0, cap = 0; bool over = false; T dummy{};
+	void Init(Arena& a, size_t c) { d = (T*)a.Take(c * sizeof(T)); cap = d ? c : 0; over = !d; }
+	void push_back(const T& v) { if (n < cap) d[n++] = v; else over = true; }
+	size_t size() const { return n; }
+	void resize(size_t k) { if (k <= cap) n = k; }
+	T& operator[](size_t i) { return i < n ? d[i] : dummy; }
+	T* begin() { return d; }
+	T* end() { return d + n; }
+	};
 
 inline uint32_t Ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >> n) | (v << (32 - n)) : v; }
 
 class Emitter
 	{
 public:
-	std::vector<uint32_t> c;
+	Vec<uint32_t> c;
 	void Put(uint32_t w) { c.push_back(w); }
 	size_t Here() const { return c.size(); }
 	// 32-bit constant into wd (movz + movk)
@@ -57,16 +75,19 @@ class Translator
 	{
 public:
 	Translator(const uint32_t* aW, size_t aN, uint32_t aBase) : iW(aW), iN(aN), iBase(aBase) {}
-	XlateResult Run();
+	int Run(Arena& aArena, XlateOut& aOut);
 private:
 	const uint32_t* iW; size_t iN; uint32_t iBase;
 	Emitter e;
-	std::vector<size_t> iHostAt;			// guest instruction index -> host instruction index
+	Vec<size_t> iHostAt;				// guest instruction index -> host instruction index
 	struct Fix { size_t at; uint32_t target; bool cond; };
-	std::vector<Fix> iFix;
+	Vec<Fix> iFix;
 	uint32_t iPc = 0;					// the current instruction's guest address
+	// an instruction that cannot be translated: back to Run's per-word handler (no exceptions in the runtime)
+	intptr_t iJmp[5];
+	const char* iWhy = 0;
 
-	[[noreturn]] void Bad(const char* why) { throw Fail{why}; }
+	[[noreturn]] void Bad(const char* why) { iWhy = why; __builtin_longjmp(iJmp, 1); }
 	unsigned R(unsigned r) { if (r == 15) Bad("pc as an operand here"); return r; }
 	void One(uint32_t w);
 	void DataProc(uint32_t w);
@@ -524,7 +545,8 @@ void Translator::Stubs()
 	e.Put(0x8B000000u | (XS0 << 16) | (XS1 << 5) | XS0);			// add x16, x17, x16
 	e.Br(XS0);
 	const size_t out = e.Here();
-	for (size_t t : {t1, t2, t3}) e.c[t] |= ((uint32_t)(out - t) & 0x3FFF) << 5;
+	const size_t ts[3] = {t1, t2, t3};
+	for (size_t t : ts) e.c[t] |= ((uint32_t)(out - t) & 0x3FFF) << 5;
 	e.Const(XS1, iBase);
 	e.AddSubReg(false, false, XS0, XS0, XS1, 0, 0);				// w16 += base
 	iExit = e.Here();
@@ -738,29 +760,33 @@ void Translator::Vfp(uint32_t w)
 		}
 	}
 
-XlateResult Translator::Run()
+int Translator::Run(Arena& aArena, XlateOut& aOut)
 	{
-	XlateResult res;
+	// sizes: at most ~40 host words per guest word (VLDM of 16 singles is the longest), the stubs, the table
+	e.c.Init(aArena, iN * 40 + 64);
+	iHostAt.Init(aArena, iN);
+	iFix.Init(aArena, iN);
+	aOut.untranslated = 0; aOut.error = 0; aOut.errorAt = 0;
 	Stubs();
-	const size_t start = e.Here();
 	for (size_t i = 0; i < iN; i++)
 		{
 		iPc = iBase + 4 * (uint32_t)i;
 		iHostAt.push_back(e.Here());
 		const size_t mark = e.Here(), fixes = iFix.size();
-		try { One(iW[i]); }
-		catch (const Fail& f)
+		if (__builtin_setjmp(iJmp) == 0)
+			One(iW[i]);
+		else
 			{
 			// not translatable (a literal pool word, or an instruction of a later rung): a trap, should it run
+			const uint32_t pc = iBase + 4 * (uint32_t)(iHostAt.size() - 1);
 			e.c.resize(mark); iFix.resize(fixes);
-			e.Put(0xD4200000u | ((i & 0xFFFF) << 5));			// brk #<word index>
-			if (res.error.empty()) { res.error = f.why; res.errorAt = iPc; }
-			res.untranslated++;
-			res.traps.push_back({iPc, f.why});
+			e.Put(0xD4200000u | ((uint32_t)((pc - iBase) / 4 & 0xFFFF) << 5));	// brk #<word index>
+			if (!aOut.error) { aOut.error = iWhy; aOut.errorAt = pc; }
+			aOut.untranslated++;
+			if (aOut.trap) aOut.trap(aOut.trapArg, pc, iWhy);
 			}
 		}
-	(void)start;
-	for (const Fix& f : iFix)
+	for (Fix& f : iFix)
 		{
 		const int32_t rel = (int32_t)iHostAt[(f.target - iBase) / 4] - (int32_t)f.at;
 		e.c[f.at] |= f.cond ? (((uint32_t)rel & 0x7FFFF) << 5) : ((uint32_t)rel & 0x3FFFFFF);
@@ -769,16 +795,21 @@ XlateResult Translator::Run()
 	const uint32_t tableBytes = (uint32_t)(e.Here() - iTableAdr) * 4;
 	e.c[iTableAdr] |= ((tableBytes >> 2) & 0x7FFFF) << 5;
 	for (size_t i = 0; i < iN; i++) e.Put((uint32_t)iHostAt[i] * 4);
-	res.code = e.c;
-	for (size_t i = 0; i < iN; i++) res.entry.push_back((uint32_t)iHostAt[i] * 4);
-	return res;
+	if (e.c.over || iHostAt.over || iFix.over) return -1;		// the arena was too small
+	aOut.code = e.c.d; aOut.codeWords = e.c.size();
+	aOut.entry = iHostAt.d;
+	return 0;
 	}
 
 } // namespace
 
-XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase)
+int TranslateA32Raw(const uint32_t* aWords, size_t aCount, uint32_t aBase, void* aArena, size_t aArenaBytes, XlateOut& aOut)
 	{
-	return Translator(aWords, aCount, aBase).Run();
+	Arena a{(unsigned char*)aArena, aArenaBytes};
+	Translator* x = (Translator*)a.Take(sizeof(Translator));
+	if (!x) return -1;
+	new (x) Translator(aWords, aCount, aBase);
+	return x->Run(a, aOut);
 	}
 
 } // namespace sop64

@@ -21,8 +21,11 @@
 #include <utility>
 #include <vector>
 
+#include "xlate_core.h"
+
 namespace sop64 {
 
+// the host-side form (tests, tools): STL results over TranslateA32Raw
 struct XlateResult
 	{
 	std::vector<uint32_t> code;		// AArch64 instructions (position independent), then the dispatch table
