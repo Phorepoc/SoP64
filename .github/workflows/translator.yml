@@ -1,0 +1,15 @@
+# Copyright The Phorepoc Authors
+# SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
+name: translator
+on:
+  push:
+    paths: ["translator/**", ".github/workflows/translator.yml"]
+  pull_request:
+    paths: ["translator/**", ".github/workflows/translator.yml"]
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t sop64-xlate-test translator/test
+      - run: docker run --rm -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh
