@@ -74,10 +74,13 @@ const uint32_t AA64_LDR = 0xB9400000u, AA64_STR = 0xB9000000u, AA64_LDRB = 0x394
 class Translator
 	{
 public:
-	Translator(const uint32_t* aW, size_t aN, uint32_t aBase) : iW(aW), iN(aN), iBase(aBase) {}
+	// aThumb: a Thumb section (aN halfwords at aW); else A32 (aN words)
+	Translator(const uint32_t* aW, size_t aN, uint32_t aBase, bool aThumb)
+		: iW(aW), iH((const uint16_t*)aW), iN(aN), iBase(aBase), iThumb(aThumb), iUnit(aThumb ? 2 : 4) {}
 	int Run(Arena& aArena, XlateOut& aOut);
 private:
-	const uint32_t* iW; size_t iN; uint32_t iBase;
+	const uint32_t* iW; const uint16_t* iH; size_t iN; uint32_t iBase;
+	bool iThumb; uint32_t iUnit;			// a Thumb section: one entry per halfword
 	Emitter e;
 	Vec<size_t> iHostAt;				// guest instruction index -> host instruction index
 	struct Fix { size_t at; uint32_t target; bool cond; };
@@ -97,6 +100,12 @@ private:
 	void LoadStoreExtra(uint32_t w);
 	void BlockTransfer(uint32_t w);
 	void FixLogicalFlags(unsigned res);
+	// Thumb: one instruction at iPc (h2 = the next halfword); most map onto their A32 equivalent (A32), translated with
+	// pc reading as iPc + 4. Returns its length in halfwords.
+	unsigned ThumbOne(uint32_t h, uint32_t h2);
+	void A32(uint32_t w) { const uint32_t pc = iPc; iPc -= 4; One(w); iPc = pc; }
+	bool Inside(uint32_t g) const { return g >= iBase && g - iBase < iUnit * (uint32_t)iN; }
+	void ThumbBranch(uint32_t target, unsigned cond, bool link, bool toArm);
 	// the section's fixed stubs (see Run): the dispatcher (w16 = a guest address) and the exit to the host (ret, w16 =
 	// the guest address the guest went to)
 	size_t iDispatch = 0, iExit = 0, iTableAdr = 0;
@@ -146,8 +155,42 @@ unsigned Translator::Op2(uint32_t w, bool flagsLogical, bool& carryDone)
 		{
 		// shift by Rs[7:0]: LSL/LSR by 32 or more = 0, ASR = the sign, ROR = by Rs[4:0]. The amount is clamped
 		// without flags: Rs[7:5] != 0 -> 63 (the 64-bit shift of the zero- or sign-extended value then gives A32's result)
-		if (flagsLogical) Bad("register-shifted register operand with S (logical)");
 		const unsigned m = R(w & 0xF), rs = R((w >> 8) & 0xF), type = (w >> 5) & 3;
+		if (flagsLogical)
+			{
+			// the shifter's carry (x17 holds the guest NZCV, so the host flags are free here): amount a = Rs[7:0];
+			// a == 0 keeps C. LSL: bit 32 of (Rm << min(a, 33)); LSR / ASR: bit 0 of ((Rm << 1) >> min(a, 33)) on the
+			// zero- / sign-extended value; ROR: bit ((a - 1) & 31)
+			e.Put(0x12001C00u | (rs << 5) | XS2);					// and w15, ws, #0xff
+			const size_t skip = e.Here(); e.Put(0x34000000u | XS2);			// cbz w15, keep C
+			if (type == 3)
+				{
+				e.Put(0x51000400u | (XS2 << 5) | XS2);				// sub w15, w15, #1
+				e.Put(0x12001000u | (XS2 << 5) | XS2);				// and w15, w15, #31
+				e.Put(0x1AC02400u | (XS2 << 16) | (m << 5) | XS0);		// lsrv w16, wm, w15
+				}
+			else
+				{
+				e.Put(0x52800000u | (33u << 5) | XS0);				// mov w16, #33
+				e.Put(0x6B000000u | (XS0 << 16) | (XS2 << 5) | ZR);		// cmp w15, w16
+				e.Put(0x1A800000u | (XS0 << 16) | (3u << 12) | (XS2 << 5) | XS2);	// csel w15, w15, w16, lo
+				if (type == 0)
+					{
+					e.Put(0x9AC02000u | (XS2 << 16) | (m << 5) | XS0);		// lslv x16, xm, x15
+					e.Put(0xD3400000u | (32u << 16) | (32u << 10) | (XS0 << 5) | XS0);	// ubfx x16, x16, #32, #1
+					}
+				else
+					{
+					if (type == 2) e.Put(0x93407C00u | (m << 5) | XS0);		// sxtw x16, wm
+					else e.Logical(1, false, XS0, ZR, m, 0, 0);			// mov w16, wm
+					e.Put(0xD3400000u | (63u << 16) | (62u << 10) | (XS0 << 5) | XS0);	// lsl x16, x16, #1
+					e.Put((type == 2 ? 0x9AC02800u : 0x9AC02400u) | (XS2 << 16) | (XS0 << 5) | XS0);	// asrv / lsrv
+					}
+				}
+			e.Put(0xB3400000u | (35u << 16) | (0u << 10) | (XS0 << 5) | XS1);	// bfi x17, x16, #29, #1 (bit 0)
+			e.c[skip] |= ((uint32_t)(e.Here() - skip) & 0x7FFFF) << 5;
+			carryDone = true;
+			}
 		if (type == 3) { e.Put(0x1AC02C00u | (rs << 16) | (m << 5) | XS0); return XS0; }		// rorv w16, wm, ws
 		e.Put(0x12001C00u | (rs << 5) | XS2);					// and w15, ws, #0xff
 		e.Put(0x53000000u | (5u << 16) | (31u << 10) | (XS2 << 5) | XS0);	// lsr w16, w15, #5
@@ -171,7 +214,16 @@ unsigned Translator::Op2(uint32_t w, bool flagsLogical, bool& carryDone)
 	if (type == 3 && amt == 0)
 		{
 		// RRX: C:Rm >> 1
-		if (flagsLogical) Bad("RRX with S (logical)");
+		if (flagsLogical)
+			{
+			// RRXS: the old C (x17 bit 29) in, Rm bit 0 out as the new C
+			e.Put(0x53000000u | (29u << 16) | (29u << 10) | (XS1 << 5) | XS0);	// ubfx w16, w17, #29, #1
+			e.Put(0x13800000u | (m << 16) | (1u << 10) | (XS0 << 5) | XS0);		// extr w16, w16, wm, #1
+			e.Put(0x12000000u | (m << 5) | XS2);					// and w15, wm, #1
+			e.Put(0xB3400000u | (35u << 16) | (0u << 10) | (XS2 << 5) | XS1);	// bfi x17, x15, #29, #1
+			carryDone = true;
+			return XS0;
+			}
 		e.MrsNzcv(XS0);
 		e.Put(0x53000000u | (29u << 16) | (29u << 10) | (XS0 << 5) | XS0);	// ubfx w16, w16, #29, #1
 		e.Put(0x13800000u | (m << 16) | (1u << 10) | (XS0 << 5) | XS0);		// extr w16, w16, wm, #1
@@ -397,6 +449,14 @@ void Translator::One(uint32_t w)
 	if (cond == 0xF)
 		{
 		if ((w & 0xFD70F000u) == 0xF550F000u) return;			// PLD: a hint, nothing to do
+		if ((w & 0xFE000000u) == 0xFA000000u)				// BLX #imm: a call into Thumb code
+			{
+			const uint32_t target = iPc + 8 + (uint32_t)((int32_t)(w << 8) >> 6) + ((w >> 23) & 2);
+			e.Const(14, iPc + 4);
+			e.Const(XS0, target | 1);
+			BranchTo(iExit);
+			return;
+			}
 		Bad("unconditional instruction space");
 		}
 	// B / BL
@@ -404,7 +464,7 @@ void Translator::One(uint32_t w)
 		{
 		const int32_t off = (int32_t)(w << 8) >> 6;
 		const uint32_t target = iPc + 8 + (uint32_t)off;
-		const bool link = (w >> 24) & 1, inside = target >= iBase && target < iBase + 4 * iN;
+		const bool link = (w >> 24) & 1, inside = !iThumb && Inside(target);
 		if (!link && inside)
 			{
 			iFix.push_back({e.Here(), target, cond != 14});
@@ -535,13 +595,18 @@ void Translator::One(uint32_t w)
 void Translator::Stubs()
 	{
 	iDispatch = e.Here();
-	e.Const(XS1, iBase);
+	const uint32_t base = iBase + (iThumb ? 1 : 0);				// a Thumb address has bit 0 set
+	e.Const(XS1, base);
 	e.AddSubReg(true, false, XS0, XS0, XS1, 0, 0);				// w16 -= base
-	e.Const(XS1, 4 * (uint32_t)iN);
+	e.Const(XS1, iUnit * (uint32_t)iN);
 	e.Put(0xCB000000u | (XS1 << 16) | (XS0 << 5) | XS1);			// sub x17, x16, x17 (< 0 = inside)
 	const size_t t1 = e.Here(); e.Put(0x36000000u | (1u << 31) | (31u << 19) | XS1);		// tbz x17, #63, out
 	const size_t t2 = e.Here(); e.Put(0x37000000u | (0u << 19) | XS0);			// tbnz w16, #0, out
-	const size_t t3 = e.Here(); e.Put(0x37000000u | (1u << 19) | XS0);			// tbnz w16, #1, out
+	size_t t3 = 0;
+	if (iThumb)
+		e.AddSubReg(false, false, XS0, XS0, XS0, 0, 0);				// w16 += w16: halfword index * 4
+	else
+		{ t3 = e.Here(); e.Put(0x37000000u | (1u << 19) | XS0); }			// tbnz w16, #1, out
 	iTableAdr = e.Here(); e.Put(0x10000000u | XS1);				// adr x17, table (patched)
 	e.Put(0xB8604800u | (XS0 << 16) | (XS1 << 5) | XS0);			// ldr w16, [x17, w16, uxtw]
 	e.Put(0x10000000u | (((uint32_t)(-(int32_t)e.Here() * 4) >> 2 & 0x7FFFF) << 5) | (((uint32_t)(-(int32_t)e.Here() * 4)) & 3) << 29 | XS1);	// adr x17, start
@@ -549,8 +614,8 @@ void Translator::Stubs()
 	e.Br(XS0);
 	const size_t out = e.Here();
 	const size_t ts[3] = {t1, t2, t3};
-	for (size_t t : ts) e.c[t] |= ((uint32_t)(out - t) & 0x3FFF) << 5;
-	e.Const(XS1, iBase);
+	for (size_t t : ts) if (t) e.c[t] |= ((uint32_t)(out - t) & 0x3FFF) << 5;
+	e.Const(XS1, base);
 	e.AddSubReg(false, false, XS0, XS0, XS1, 0, 0);				// w16 += base
 	iExit = e.Here();
 	e.Put(0xD65F03C0u);							// ret
@@ -763,28 +828,242 @@ void Translator::Vfp(uint32_t w)
 		}
 	}
 
+// A Thumb branch to a guest address: inside this section a direct branch (conditional: b.cond), else (or to A32 code)
+// out through the exit with w16 = the target (bit 0 set for Thumb). link: lr = the next instruction (Thumb, bit 0).
+void Translator::ThumbBranch(uint32_t target, unsigned cond, bool link, bool toArm)
+	{
+	const bool inside = !toArm && Inside(target);
+	if (!link && inside)
+		{
+		iFix.push_back({e.Here(), target, cond != 14});
+		e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
+		return;
+		}
+	size_t skip = 0;
+	if (cond != 14) { skip = e.Here(); e.Put(0x54000000u | (cond ^ 1)); }
+	if (link) e.Const(14, (iPc + 4) | 1);
+	if (inside) { iFix.push_back({e.Here(), target, false}); e.Put(0x14000000u); }
+	else { e.Const(XS0, toArm ? target : target | 1); BranchTo(iExit); }
+	if (cond != 14) e.c[skip] |= ((uint32_t)(e.Here() - skip) & 0x7FFFF) << 5;
+	}
+
+// Thumb (ARMv4T-v6: the 16-bit set, BL/BLX). Basis: the Arm Architecture Reference Manual, the Thumb encodings and
+// their A32 equivalents (the same operation: an A32 word is synthesised and translated as A32, pc reading as iPc + 4).
+unsigned Translator::ThumbOne(uint32_t h, uint32_t h2)
+	{
+	const unsigned top5 = h >> 11;
+	if (top5 >= 0x1D)							// 32-bit
+		{
+		if (top5 == 0x1E && (h2 & 0xC000) == 0xC000)			// BL / BLX #imm
+			{
+			const uint32_t s = (h >> 10) & 1, j1 = (h2 >> 13) & 1, j2 = (h2 >> 11) & 1;
+			const uint32_t i1 = !(j1 ^ s), i2 = !(j2 ^ s);
+			int32_t off = (int32_t)((s << 24) | (i1 << 23) | (i2 << 22) | ((h & 0x3FF) << 12) | ((h2 & 0x7FF) << 1));
+			off = (off << 7) >> 7;
+			if (h2 & 0x1000) ThumbBranch(iPc + 4 + (uint32_t)off, 14, true, false);		// BL
+			else { e.Const(14, (iPc + 4) | 1); e.Const(XS0, ((iPc + 4) & ~3u) + (uint32_t)off); BranchTo(iExit); }	// BLX
+			return 2;
+			}
+		Bad("Thumb-2 instruction");
+		}
+	const unsigned d = h & 7, n = (h >> 3) & 7, m = (h >> 6) & 7;
+	switch (h >> 13)
+		{
+	case 0:
+		if (((h >> 11) & 3) != 3)					// LSL / LSR / ASR #imm = MOVS rd, rm, <shift> #imm
+			{ A32(0xE1B00000u | (d << 12) | (((h >> 6) & 0x1F) << 7) | (((h >> 11) & 3) << 5) | n); return 1; }
+		{
+		const bool imm = (h >> 10) & 1, sub = (h >> 9) & 1;		// ADDS / SUBS rd, rn, rm | #imm3
+		A32((imm ? 0xE2000000u : 0xE0000000u) | (sub ? 0x00500000u : 0x00900000u) | (n << 16) | (d << 12) | m);
+		return 1;
+		}
+	case 1:
+		{
+		const unsigned r = (h >> 8) & 7, imm = h & 0xFF;
+		switch ((h >> 11) & 3)
+			{
+		case 0: A32(0xE3B00000u | (r << 12) | imm); break;		// MOVS
+		case 1: A32(0xE3500000u | (r << 16) | imm); break;		// CMP
+		case 2: A32(0xE2900000u | (r << 16) | (r << 12) | imm); break;	// ADDS
+		default: A32(0xE2500000u | (r << 16) | (r << 12) | imm); break;	// SUBS
+			}
+		return 1;
+		}
+	case 2:
+		if ((h >> 10) == 0x10)						// data processing
+			{
+			const unsigned rm = n;
+			static const uint32_t kOp[16] = { 0xE0100000u, 0xE0300000u, 0, 0, 0, 0xE0B00000u, 0xE0D00000u, 0,
+				0xE1100000u, 0, 0xE1500000u, 0xE1700000u, 0xE1900000u, 0, 0xE1D00000u, 0xE1F00000u };
+			const unsigned op = (h >> 6) & 0xF;
+			switch (op)
+				{
+			case 2: case 3: case 4: case 7:				// LSLS / LSRS / ASRS / RORS rd, rd, rm
+				{
+				static const unsigned kType[8] = { 0, 0, 0, 1, 2, 0, 0, 3 };
+				A32(0xE1B00010u | (d << 12) | (rm << 8) | (kType[op] << 5) | d);	// MOVS rd, rd, <shift> rm
+				break;
+				}
+			case 9: A32(0xE2700000u | (rm << 16) | (d << 12)); break;	// NEGS = RSBS rd, rm, #0
+			case 13: A32(0xE0100090u | (d << 16) | (d << 8) | rm); break;	// MULS rd, rm, rd
+			case 8: case 10: case 11: A32(kOp[op] | (d << 16) | rm); break;	// TST / CMP / CMN
+			case 15: A32(kOp[op] | (d << 12) | rm); break;			// MVNS
+			default: A32(kOp[op] | (d << 16) | (d << 12) | rm); break;	// ANDS EORS ADCS SBCS ORRS BICS
+				}
+			return 1;
+			}
+		if ((h >> 10) == 0x11)						// high registers, BX / BLX
+			{
+			const unsigned rd = d | ((h >> 4) & 8), rm = (h >> 3) & 0xF;
+			switch ((h >> 8) & 3)
+				{
+			case 0:
+				if (rd == 15) Bad("Thumb ADD pc (a computed branch)");
+				A32(0xE0800000u | (rd << 16) | (rd << 12) | rm); break;
+			case 1: A32(0xE1500000u | (rd << 16) | rm); break;		// CMP
+			case 2:
+				if (rd != 15) { A32(0xE1A00000u | (rd << 12) | rm); break; }
+				// MOV pc, rm: a branch that stays in Thumb (bit 0 of the target ignored)
+				if (rm == 15) Bad("Thumb MOV pc, pc");
+				e.Put(0x32000000u | (R(rm) << 5) | XS0);			// orr w16, wm, #1
+				ToDispatch();
+				break;
+			default:
+				if (rm == 15)
+					{
+					// BX pc: A32 at the next word (the Thumb -> A32 veneer): out of this section
+					if (h & 0x80) Bad("Thumb BLX pc");
+					e.Const(XS0, (iPc + 4) & ~3u);
+					BranchTo(iExit);
+					break;
+					}
+				e.Logical(1, false, XS0, ZR, rm, 0, 0);			// w16 = rm (bit 0 = the state)
+				if (h & 0x80) e.Const(14, (iPc + 2) | 1);		// BLX rm
+				ToDispatch();
+				}
+			return 1;
+			}
+		if ((h >> 11) == 9)						// LDR rt, [pc, #imm8 * 4]
+			{
+			const unsigned rt = (h >> 8) & 7;
+			e.Const(XS1, ((iPc + 4) & ~3u) + (h & 0xFF) * 4);
+			e.Mem(AA64_LDR, rt, XS1);
+			return 1;
+			}
+		{
+		static const uint32_t kLs[8] = { 0xE7800000u, 0xE18000B0u, 0xE7C00000u, 0xE19000D0u,
+			0xE7900000u, 0xE19000B0u, 0xE7D00000u, 0xE19000F0u };	// STR STRH STRB LDRSB LDR LDRH LDRB LDRSH, [rn, rm]
+		A32(kLs[(h >> 9) & 7] | (n << 16) | (d << 12) | m);
+		return 1;
+		}
+	case 3:
+		{
+		const bool byte = (h >> 12) & 1, load = (h >> 11) & 1;
+		const uint32_t off = ((h >> 6) & 0x1F) * (byte ? 1 : 4);
+		A32(0xE5800000u | (load ? 1u << 20 : 0) | (byte ? 1u << 22 : 0) | (n << 16) | (d << 12) | off);
+		return 1;
+		}
+	case 4:
+		if (!((h >> 12) & 1))						// STRH / LDRH rt, [rn, #imm5 * 2]
+			{
+			const uint32_t off = ((h >> 6) & 0x1F) * 2;
+			A32(0xE1C000B0u | (((h >> 11) & 1) << 20) | (n << 16) | (d << 12) | ((off >> 4) << 8) | (off & 0xF));
+			}
+		else								// STR / LDR rt, [sp, #imm8 * 4]
+			A32(0xE58D0000u | (((h >> 11) & 1) << 20) | (((h >> 8) & 7) << 12) | ((h & 0xFF) * 4));
+		return 1;
+	case 5:
+		if (!((h >> 12) & 1))
+			{
+			const unsigned rd = (h >> 8) & 7;
+			if ((h >> 11) & 1) A32(0xE28D0F00u | (rd << 12) | (h & 0xFF));	// ADD rd, sp, #imm8 * 4
+			else e.Const(rd, ((iPc + 4) & ~3u) + (h & 0xFF) * 4);		// ADR
+			return 1;
+			}
+		// miscellaneous
+		if ((h & 0xFF00) == 0xB000)					// ADD / SUB sp, #imm7 * 4
+			{ A32(((h & 0x80) ? 0xE24DDF00u : 0xE28DDF00u) | (h & 0x7F)); return 1; }
+		if ((h & 0xF500) == 0xB100)					// CBZ / CBNZ
+			{
+			const uint32_t target = iPc + 4 + ((((h >> 9) & 1) << 6) | (((h >> 3) & 0x1F) << 1));
+			const uint32_t op = (h & 0x800) ? 0x35000000u : 0x34000000u;
+			if (Inside(target)) { iFix.push_back({e.Here(), target, true}); e.Put(op | d); }
+			else
+				{
+				const size_t skip = e.Here(); e.Put((op ^ 0x01000000u) | d);	// the opposite: past the exit
+				e.Const(XS0, target | 1); BranchTo(iExit);
+				e.c[skip] |= ((uint32_t)(e.Here() - skip) & 0x7FFFF) << 5;
+				}
+			return 1;
+			}
+		if ((h & 0xFF00) == 0xB200)					// SXTH SXTB UXTH UXTB
+			{
+			static const uint32_t kX[4] = { 0xE6BF0070u, 0xE6AF0070u, 0xE6FF0070u, 0xE6EF0070u };
+			A32(kX[(h >> 6) & 3] | (d << 12) | n);
+			return 1;
+			}
+		if ((h & 0xFE00) == 0xB400)					// PUSH {list, lr}
+			{ A32(0xE92D0000u | (h & 0xFF) | ((h & 0x100) << 6)); return 1; }
+		if ((h & 0xFE00) == 0xBC00)					// POP {list, pc}
+			{ A32(0xE8BD0000u | (h & 0xFF) | ((h & 0x100) << 7)); return 1; }
+		if ((h & 0xFFC0) == 0xBA00) { A32(0xE6BF0F30u | (d << 12) | n); return 1; }	// REV
+		if ((h & 0xFFC0) == 0xBA40) { A32(0xE6BF0FB0u | (d << 12) | n); return 1; }	// REV16
+		if ((h & 0xFF0F) == 0xBF00) return 1;				// NOP, YIELD, WFE, WFI, SEV: hints
+		if ((h & 0xFF00) == 0xBF00) Bad("Thumb IT (Thumb-2)");
+		Bad("Thumb miscellaneous (other)");
+	case 6:
+		if (!((h >> 12) & 1))						// STMIA / LDMIA rn!, {list}
+			{
+			const bool load = (h >> 11) & 1;
+			const unsigned rn = (h >> 8) & 7;
+			const bool wb = !(load && (h & (1u << rn)));
+			A32(0xE8800000u | (load ? 1u << 20 : 0) | (wb ? 1u << 21 : 0) | (rn << 16) | (h & 0xFF));
+			return 1;
+			}
+		{
+		const unsigned cond = (h >> 8) & 0xF;
+		if (cond == 0xF) { A32(0xEF000000u | (h & 0xFF)); return 1; }	// SVC #imm8
+		if (cond == 0xE) Bad("Thumb UDF");
+		ThumbBranch(iPc + 4 + (uint32_t)((int32_t)(h << 24) >> 23), cond, false, false);
+		return 1;
+		}
+	default:
+		if (top5 == 0x1C) { ThumbBranch(iPc + 4 + (uint32_t)((int32_t)(h << 21) >> 20), 14, false, false); return 1; }
+		Bad("Thumb (other)");
+		}
+	}
+
 int Translator::Run(Arena& aArena, XlateOut& aOut)
 	{
 	// the bookkeeping first, then the code gets the rest of the arena (typical code is ~3 host words per guest word,
 	// the worst single instruction ~40): a small arena fails cleanly (-1) and the caller retries with a bigger one
 	iHostAt.Init(aArena, iN);
-	iFix.Init(aArena, iN);
+	iFix.Init(aArena, iThumb ? 2 * iN : iN);	// Thumb: a BL and its step-over
 	e.c.Init(aArena, aArena.left / sizeof(uint32_t) - 4);
 	aOut.untranslated = 0; aOut.error = 0; aOut.errorAt = 0;
 	Stubs();
 	for (size_t i = 0; i < iN; i++)
 		{
-		iPc = iBase + 4 * (uint32_t)i;
+		iPc = iBase + iUnit * (uint32_t)i;
 		iHostAt.push_back(e.Here());
 		const size_t mark = e.Here(), fixes = iFix.size();
 		if (__builtin_setjmp(iJmp) == 0)
-			One(iW[i]);
+			{
+			if (!iThumb)
+				One(iW[i]);
+			else if (ThumbOne(iH[i], i + 1 < iN ? iH[i + 1] : 0) == 2)
+				{
+				// a 32-bit instruction: its second halfword has an entry of its own (decoded alone): step over it
+				iFix.push_back({e.Here(), iPc + 4, false});
+				e.Put(0x14000000u);
+				}
+			}
 		else
 			{
 			// not translatable (a literal pool word, or an instruction of a later rung): a trap, should it run
-			const uint32_t pc = iBase + 4 * (uint32_t)(iHostAt.size() - 1);
+			const uint32_t pc = iBase + iUnit * (uint32_t)(iHostAt.size() - 1);
 			e.c.resize(mark); iFix.resize(fixes);
-			e.Put(0xD4200000u | ((uint32_t)((pc - iBase) / 4 & 0xFFFF) << 5));	// brk #<word index>
+			e.Put(0xD4200000u | ((uint32_t)((pc - iBase) / iUnit & 0xFFFF) << 5));	// brk #<unit index>
 			if (!aOut.error) { aOut.error = iWhy; aOut.errorAt = pc; }
 			aOut.untranslated++;
 			if (aOut.trap) aOut.trap(aOut.trapArg, pc, iWhy);
@@ -792,7 +1071,8 @@ int Translator::Run(Arena& aArena, XlateOut& aOut)
 		}
 	for (Fix& f : iFix)
 		{
-		const int32_t rel = (int32_t)iHostAt[(f.target - iBase) / 4] - (int32_t)f.at;
+		if (!Inside(f.target)) { e.c[f.at] = 0xD4200000u; continue; }	// (a 32-bit instruction ending the section)
+		const int32_t rel = (int32_t)iHostAt[(f.target - iBase) / iUnit] - (int32_t)f.at;
 		e.c[f.at] |= f.cond ? (((uint32_t)rel & 0x7FFFF) << 5) : ((uint32_t)rel & 0x3FFFFFF);
 		}
 	// the dispatch table: each guest word's host byte offset
@@ -812,7 +1092,16 @@ int TranslateA32Raw(const uint32_t* aWords, size_t aCount, uint32_t aBase, void*
 	Arena a{(unsigned char*)aArena, aArenaBytes};
 	Translator* x = (Translator*)a.Take(sizeof(Translator));
 	if (!x) return -1;
-	new (x) Translator(aWords, aCount, aBase);
+	new (x) Translator(aWords, aCount, aBase, false);
+	return x->Run(a, aOut);
+	}
+
+int TranslateT32Raw(const uint16_t* aHalves, size_t aCount, uint32_t aBase, void* aArena, size_t aArenaBytes, XlateOut& aOut)
+	{
+	Arena a{(unsigned char*)aArena, aArenaBytes};
+	Translator* x = (Translator*)a.Take(sizeof(Translator));
+	if (!x) return -1;
+	new (x) Translator((const uint32_t*)aHalves, aCount, aBase, true);
 	return x->Run(a, aOut);
 	}
 

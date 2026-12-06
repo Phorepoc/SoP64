@@ -14,4 +14,4 @@ symtab = next(s for s in secs if s[1] == 2); strtab = secs[symtab[6]]
 for i in range(symtab[5] // 16):
     nm, val, size, info, oth, ndx = struct.unpack_from('<IIIBBH', d, symtab[4] + 16 * i)
     name = d[strtab[4] + nm:d.index(b'\0', strtab[4] + nm)].decode()
-    if name.startswith('f_') and (info & 0xf) == 2: print('#define OFF_%s 0x%xu' % (name, val - text[3]))
+    if name.startswith('f_') and (info & 0xf) == 2: print('#define OFF_%s 0x%xu' % (name, (val & ~1) - text[3]))

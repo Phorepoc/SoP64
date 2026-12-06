@@ -29,9 +29,31 @@ unsigned f_clz(unsigned a) { return a ? __builtin_clz(a) : 32; }
 /* a Symbian EXE's first instruction ("tst pc, #0": Z set) after a compare: the logical S keeps its carry */
 unsigned f_tstpc(unsigned a)
 	{
+#ifdef __thumb__
+	return 1 | (a >= 5 ? 2 : 0);	/* (A32 only: the same result in C) */
+#else
 	unsigned r;
 	__asm__ volatile("cmp %1, #5\n\ttst pc, #0\n\tmov %0, #0\n\torreq %0, %0, #1\n\torrcs %0, %0, #2" : "=&r"(r) : "r"(a) : "cc");
 	return r;
+#endif
+	}
+/* (C = 1 before each: a zero amount keeps it) the shifter's carry of a register-shifted MOVS (k 0-3: LSL LSR ASR ROR) and of RRXS (k 4): value + carry */
+unsigned f_shc(unsigned a, unsigned s, unsigned k)
+	{
+#ifdef __thumb__
+	(void)s; (void)k; return a;
+#else
+	unsigned r, c;
+	switch (k)
+		{
+	case 0: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, lsl %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
+	case 1: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, lsr %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
+	case 2: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, asr %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
+	case 3: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, ror %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
+	default: __asm__ volatile("cmp %3, #1\n\tmovs %0, %2, rrx\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
+		}
+	return r * 2 + c;
+#endif
 	}
 /* ARMv6/v7 integer forms (built with -march=armv7-a in the v7 pass): movw/movt, bit fields, extends, rev */
 unsigned f_v7(unsigned a, unsigned b)

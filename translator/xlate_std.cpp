@@ -1,19 +1,21 @@
 // Copyright The Phorepoc Authors
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 
-// xlate_std.cpp -- TranslateA32 (xlate.h) for host tools and tests: TranslateA32Raw with a heap arena.
+// xlate_std.cpp -- TranslateA32 / TranslateT32 (xlate.h) for host tools and tests: the raw translators with a heap arena.
 #include "xlate.h"
 
 namespace sop64 {
 
-XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase)
+namespace {
+
+template <class F> XlateResult Translate(size_t aCount, size_t aArenaBytes, F aRaw)
 	{
 	XlateResult r;
-	std::vector<unsigned char> arena(aCount * 64 + 65536);
+	std::vector<unsigned char> arena(aArenaBytes);
 	XlateOut o;
 	o.trap = [](void* a, uint32_t pc, const char* why) { ((XlateResult*)a)->traps.push_back({pc, why}); };
 	o.trapArg = &r;
-	if (TranslateA32Raw(aWords, aCount, aBase, arena.data(), arena.size(), o) != 0)
+	if (aRaw(arena.data(), arena.size(), o) != 0)
 		{
 		r.error = "arena too small";
 		return r;
@@ -24,6 +26,20 @@ XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase)
 	if (o.error) r.error = o.error;
 	r.errorAt = o.errorAt;
 	return r;
+	}
+
+} // namespace
+
+XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase)
+	{
+	return Translate(aCount, aCount * 64 + 65536, [&](void* a, size_t n, XlateOut& o)
+		{ return TranslateA32Raw(aWords, aCount, aBase, a, n, o); });
+	}
+
+XlateResult TranslateT32(const uint16_t* aHalves, size_t aCount, uint32_t aBase)
+	{
+	return Translate(aCount, aCount * 48 + 65536, [&](void* a, size_t n, XlateOut& o)
+		{ return TranslateT32Raw(aHalves, aCount, aBase, a, n, o); });
 	}
 
 } // namespace sop64

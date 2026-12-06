@@ -13,4 +13,5 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t sop64-xlate-test translator/test
       - run: docker run --rm -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh
-      - run: docker run --rm -e GUEST_ARCH=armv5te -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh
+      - run: docker run --rm -e GUEST_ARCH=armv5te -e GUEST_FPU=vfp -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh
+      - run: docker run --rm -e GUEST_THUMB=1 -e GUEST_ARCH=armv5te -e GUEST_FPU=vfp -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh

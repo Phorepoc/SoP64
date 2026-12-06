@@ -40,6 +40,8 @@ struct XlateResult
 // host return address; the guest returns (or leaves the section) by "ret" with w16 = the guest address it went to.
 // The section's words must be mapped at aBase too (literal pools, pc-relative data are read there).
 XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase);
+// The same for a Thumb section (aCount halfwords; entry[i] = halfword i, entered with Thumb addresses: bit 0 set).
+XlateResult TranslateT32(const uint16_t* aHalves, size_t aCount, uint32_t aBase);
 
 } // namespace sop64
 
