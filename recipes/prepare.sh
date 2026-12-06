@@ -8,7 +8,7 @@
 #
 # The 32-bit images come from SOP64_ARM_IMG (a 32-bit component build's arm/img directory) or, when it is not set, from
 # the published 32-bit core layer ghcr.io/phorepoc/core-arm:<SOP64_CORE> (default: the core commit the build pins,
-# PHOREPOC_CORE_COMMIT, else main) -- the same core as the 64-bit image.
+# PHOREPOC_CORE_COMMIT, else the PHOREPOC_CORE checkout's HEAD, else main) -- the same core as the 64-bit image.
 # PHOREPOC_BUILD = the build tree (default ../build), PHOREPOC_PDK = the pdk checkout (default ../pdk).
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,7 +17,9 @@ export PHOREPOC_PDK="${PHOREPOC_PDK:-$HERE/../pdk}"
 OUT="$BUILD/sop64"; rm -rf "$OUT"; mkdir -p "$OUT/bin32"
 SRC="${SOP64_ARM_IMG:-}"
 if [ -z "$SRC" ]; then
-  ref="ghcr.io/phorepoc/core-arm:${SOP64_CORE:-${PHOREPOC_CORE_COMMIT:-main}}"
+  core="${SOP64_CORE:-${PHOREPOC_CORE_COMMIT:-}}"
+  [ -z "$core" ] && [ -n "${PHOREPOC_CORE:-}" ] && core=$(git -C "$PHOREPOC_CORE" rev-parse HEAD 2>/dev/null || true)
+  ref="ghcr.io/phorepoc/core-arm:${core:-main}"
   SRC="$OUT/arm-img"; mkdir -p "$SRC"
   docker pull -q "$ref" >/dev/null
   id=$(docker create "$ref" true); docker cp "$id:/build/arm/img/." "$SRC/"; docker rm "$id" >/dev/null
