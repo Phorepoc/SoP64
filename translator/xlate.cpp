@@ -467,6 +467,11 @@ void Translator::One(uint32_t w)
 			BranchTo(iExit);
 			return;
 			}
+		if (w == 0xF57FF01Fu) { e.Put(0xD503305Fu); return; }			// CLREX
+		if ((w & 0xFFFFFFF0u) == 0xF57FF040u) { e.Put(0xD5033B9Fu); return; }	// DSB -> dsb ish
+		if ((w & 0xFFFFFFF0u) == 0xF57FF050u) { e.Put(0xD5033BBFu); return; }	// DMB -> dmb ish
+		if ((w & 0xFFFFFFF0u) == 0xF57FF060u) { e.Put(0xD5033FDFu); return; }	// ISB
+		if ((w & 0xFD70F000u) == 0xF550F000u || (w & 0xFD70F010u) == 0xF650F000u) return;	// PLD / PLDW / PLI: hints
 		Bad("unconditional instruction space");
 		}
 	// B / BL
@@ -575,6 +580,17 @@ void Translator::One(uint32_t w)
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0F30u) e.Put(0x5AC00800u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0FB0u) e.Put(0x5AC00400u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV16
 	else if ((w & 0x0FFF0FF0u) == 0x06FF0F30u) e.Put(0x5AC00000u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// RBIT
+	else if ((w & 0x0F8000F0u) == 0x01800090u && ((w >> 8) & 0xF) == 0xF)	// LDREX / STREX (B, H, D): the AArch64 exclusives
+		{
+		const unsigned op = (w >> 21) & 3, n = R((w >> 16) & 0xF), d = R((w >> 12) & 0xF), m = w & 0xF;
+		static const uint32_t kLd[4] = { 0x885F7C00u, 0x887F0000u, 0x085F7C00u, 0x485F7C00u };	// ldxr / ldxp / ldxrb / ldxrh
+		static const uint32_t kSt[4] = { 0x88007C00u, 0x88200000u, 0x08007C00u, 0x48007C00u };	// stxr / stxp / stxrb / stxrh
+		e.Logical(1, false, XS1, ZR, n, 0, 0);					// w17 = Rn (the address, zero-extended)
+		if (w & 0x00100000u)							// LDREX: Rt = bits 15-12 (D: Rt, Rt+1)
+			e.Put(kLd[op] | (op == 1 ? (R(d + 1) << 10) : 0) | (XS1 << 5) | d);
+		else									// STREX Rd, Rt, [Rn]: Rd = the status
+			e.Put(kSt[op] | (d << 16) | (op == 1 ? (R(m + 1) << 10) : 0) | (XS1 << 5) | R(m));
+		}
 	else if (((w >> 26) & 3) == 0) DataProc(w);
 	else if (((w >> 26) & 3) == 1) LoadStore(w);
 	else if (((w >> 25) & 7) == 4) BlockTransfer(w);
@@ -600,6 +616,9 @@ void Translator::One(uint32_t w)
 			e.Put(0x2A0003E0u | (rd << 16) | XS0);
 			e.Put(0xD51BD040u | XS0);
 			}
+		else if (cp == 15 && (w & 0x0FFF0FFFu) == 0x0E070FBAu) e.Put(0xD5033BBFu);	// the ARMv6 cp15 barriers: DMB
+		else if (cp == 15 && (w & 0x0FFF0FFFu) == 0x0E070F9Au) e.Put(0xD5033B9Fu);	// DSB
+		else if (cp == 15 && (w & 0x0FFF0FFFu) == 0x0E070F95u) e.Put(0xD5033FDFu);	// ISB (the prefetch flush)
 		else if (cp == 15) Bad((w & 0x0F100010u) == 0x0E100010u ? "cp15 read (MRC p15)" : "cp15 other");
 		else if (cp == 10 || cp == 11) Vfp(w);
 		else

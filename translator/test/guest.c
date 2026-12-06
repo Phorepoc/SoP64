@@ -75,3 +75,20 @@ unsigned f_fp(unsigned a, unsigned b)
 	}
 unsigned f_fsum(const float* p, unsigned n) { float s = 0; for (unsigned i = 0; i < n; i++) s += p[i] * p[i]; return (unsigned)(int)(s * 16.0f); }
 unsigned f_dsum(const double* p, unsigned n) { double s = 0, m = 0; for (unsigned i = 0; i < n; i++) { s += p[i]; if (p[i] > m) m = p[i]; } return (unsigned)(int)(s * 8.0 + m); }
+/* ARMv6K+ exclusives and barriers (ldrex / strex / dmb; the fallback elsewhere): an atomic add, a compare-and-swap */
+unsigned f_atomic(unsigned* p, unsigned a, unsigned b)
+	{
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 7 && !defined(__thumb__)
+	unsigned old = __atomic_fetch_add(p, a, __ATOMIC_SEQ_CST);
+	unsigned e = old + a;
+	const int ok = __atomic_compare_exchange_n(p, &e, e ^ b, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	const int bad = __atomic_compare_exchange_n(p, &old, 7, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	unsigned char* c = (unsigned char*)p; __atomic_fetch_add(c, 3, __ATOMIC_SEQ_CST);
+	unsigned short* h = (unsigned short*)p; __atomic_fetch_xor(h + 1, 0x5A5A, __ATOMIC_SEQ_CST);
+	return *p ^ (ok << 1) ^ bad ^ old;
+#else
+	unsigned old = *p, e = old + a; *p = e ^ b;
+	((unsigned char*)p)[0] += 3; ((unsigned short*)p)[1] ^= 0x5A5A;
+	return *p ^ 2 ^ (e == old ? 1 : 0) ^ old;
+#endif
+	}
