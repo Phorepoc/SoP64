@@ -34,8 +34,8 @@ const TInt KSop64CapsKey = 0xE7015A64;		// = adaptation-arm64 backend/xa_sop64.c
 const TInt KSop64ModeKey = 0xE7015A65;
 const TInt KSop64CapNative = 1;
 const TInt KSop64ModeAuto = 0, KSop64ModeTranslate = 2;
-const TInt KChunkMax = 64 << 20;			// address space for one process's translations
-const TInt KMaxSections = 96;				// code segments per process
+const TInt KChunkMax = 256 << 20;			// address space for one process's translations (committed as used)
+const TInt KFirstSections = 64;				// code segments per process: the table doubles from here
 const TInt KMaxProcesses = 32;
 const TInt KPageSize = 4096;			// the arm64 kernel's page (4 KB granule)
 
@@ -57,7 +57,8 @@ struct TProcessXlate
 	TLinAddr iBase;			// the chunk's user address
 	TInt iUsed;				// bytes in use (page 0 = the trampoline)
 	TInt iSections;
-	TSection iSection[KMaxSections];
+	TInt iCapacity;
+	TSection* iSection;		// (kernel heap; an app's closure is ~ 100 DLLs, each with its A32 and maybe a Thumb section)
 	};
 
 TProcessXlate TheTable[KMaxProcesses];
@@ -87,10 +88,11 @@ TProcessXlate* Find(DProcess* aP, TBool aCreate)
 		return NULL;
 	for (TInt i = 0; i < KMaxProcesses; i++)
 		if (!TheTable[i].iProcessId)
-			{ memclr(&TheTable[i], sizeof(TProcessXlate)); TheTable[i].iProcessId = aP->iId; return &TheTable[i]; }
+			{ Kern::Free(TheTable[i].iSection); memclr(&TheTable[i], sizeof(TProcessXlate)); TheTable[i].iProcessId = aP->iId; return &TheTable[i]; }
 	// full: reuse an entry (its process has most likely exited: its chunk went with it)
 	TProcessXlate* x = &TheTable[TheNextVictim];
 	TheNextVictim = (TheNextVictim + 1) % KMaxProcesses;
+	Kern::Free(x->iSection);
 	memclr(x, sizeof(TProcessXlate));
 	x->iProcessId = aP->iId;
 	return x;
@@ -100,8 +102,12 @@ TProcessXlate* Find(DProcess* aP, TBool aCreate)
 TLinAddr Grow(TProcessXlate& aX, TInt aBytes)
 	{
 	aBytes = (aBytes + KPageSize - 1) & ~(KPageSize - 1);
-	if (aX.iUsed + aBytes > KChunkMax || aX.iChunk->Adjust(aX.iUsed + aBytes) != KErrNone)
+	const TInt r = (aX.iUsed + aBytes > KChunkMax) ? KErrOverflow : aX.iChunk->Adjust(aX.iUsed + aBytes);
+	if (r != KErrNone)
+		{
+		Kern::Printf("[sop64] translation chunk: %d bytes more (of %d used) failed: %d", aBytes, aX.iUsed, r);
 		return 0;
+		}
 	const TLinAddr a = aX.iBase + aX.iUsed;
 	aX.iUsed += aBytes;
 	return a;
@@ -160,8 +166,18 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 		if (!s.iThumb == !aThumb && aGuest - s.iGuest < s.Unit() * s.iUnits)
 			return &s;
 		}
-	if (aX.iSections == KMaxSections)
-		return NULL;
+	if (aX.iSections == aX.iCapacity)
+		{
+		const TInt cap = aX.iCapacity ? 2 * aX.iCapacity : KFirstSections;
+		TSection* s = (TSection*)Kern::ReAlloc(aX.iSection, cap * sizeof(TSection));
+		if (!s)
+			{
+			Kern::Printf("[sop64] no memory for %d sections", cap);
+			return NULL;
+			}
+		aX.iSection = s;
+		aX.iCapacity = cap;
+		}
 	DCodeSeg::Wait();
 	// the kernel sees a 32-bit process's memory at KSop64AliasBase + x (kern_priv.h): code segments, user copies
 	DCodeSeg* cs = Kern::CodeSegFromAddress(KSop64AliasBase + aGuest, aP);
