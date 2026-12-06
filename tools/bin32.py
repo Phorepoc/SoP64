@@ -8,7 +8,8 @@ The 32-bit component build (the pdk emitter) writes a DLL's export table after t
 leaves the capabilities to rombuild (0 in the file). SoP64 loads these images with the RAM loader, which expects:
   * the export table inside the code section, one text relocation per export (the layout of a RAM-loaded image);
   * the capabilities in the header: a RAM loader refuses a process whose DLLs do not cover its capabilities (-46).
-The import section, the data section and its relocations are carried through unchanged. Compressed images are refused.
+The import section, the data section and its relocations are carried through unchanged; an exported variable (an
+export in the data section) gets a data relocation. Compressed images are refused.
 Needs PHOREPOC_PDK (the pdk checkout: tools/emitter/e32image.py).
 """
 import argparse
@@ -35,9 +36,12 @@ def exports_in_code(b):
     if not expcnt or expoff < codeoff + codesz:
         return b                                    # no exports, or already in the code
     exports = struct.unpack_from("<%dI" % expcnt, b, expoff)
-    bad = [i + 1 for i, x in enumerate(exports) if not codebase <= x < codebase + codesz]
+    database, bsssz = u32(b, 0x50), u32(b, 0x38)
+    in_code = lambda x: codebase <= x < codebase + codesz
+    in_data = lambda x: database <= x < database + datasz + bsssz      # an exported variable
+    bad = [i + 1 for i, x in enumerate(exports) if not (in_code(x) or in_data(x))]
     if bad:
-        raise ValueError("exports outside the code: %s" % bad[:8])
+        raise ValueError("exports outside the code and the data: %s" % bad[:8])
     code = bytes(b[codeoff:codeoff + codesz])
     code += b"\0" * (-len(code) % 4)
     exp_at = len(code)
@@ -55,8 +59,8 @@ def exports_in_code(b):
             p += bs
         if len(rel) != count:
             raise ValueError("code relocation count %d, %d read" % (count, len(rel)))
-    for i in range(expcnt):
-        rel[exp_at + 4 * i] = 1                     # a text relocation per export
+    for i, x in enumerate(exports):
+        rel[exp_at + 4 * i] = 1 if in_code(x) else 2    # a text relocation per export; a data one for a variable
     blocks = b""
     for page in sorted({o & ~0xFFF for o in rel}):
         ents = [(rel[o] << 12) | (o & 0xFFF) for o in sorted(rel) if o & ~0xFFF == page]
