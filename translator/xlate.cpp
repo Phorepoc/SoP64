@@ -1,0 +1,367 @@
+// Copyright The Phorepoc Authors
+// SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
+
+// xlate.cpp -- the rung-1 A32 -> AArch64 translator (see xlate.h for the register and flag model).
+// Basis: the Arm Architecture Reference Manual (A32 encodings, ARMv5/v6; the AArch64 encodings of the instructions
+// emitted). New code (Phorepoc).
+#include "xlate.h"
+
+#include <map>
+
+namespace sop64 {
+namespace {
+
+const unsigned XS0 = 16, XS1 = 17, ZR = 31;	// scratch registers; the zero register
+
+struct Fail { std::string why; };
+
+inline uint32_t Ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >> n) | (v << (32 - n)) : v; }
+
+class Emitter
+	{
+public:
+	std::vector<uint32_t> c;
+	void Put(uint32_t w) { c.push_back(w); }
+	size_t Here() const { return c.size(); }
+	// 32-bit constant into wd (movz + movk)
+	void Const(unsigned d, uint32_t v)
+		{
+		Put(0x52800000u | ((v & 0xFFFF) << 5) | d);			// movz wd, #lo
+		if (v >> 16)
+			Put(0x72A00000u | ((v >> 16) << 5) | d);			// movk wd, #hi, lsl 16
+		}
+	void AddSubReg(bool sub, bool s, unsigned d, unsigned n, unsigned m, unsigned sh, unsigned amt)
+		{ Put(0x0B000000u | (sub ? 0x40000000u : 0) | (s ? 0x20000000u : 0) | (sh << 22) | (m << 16) | (amt << 10) | (n << 5) | d); }
+	void AddSubImm(bool sub, bool s, unsigned d, unsigned n, uint32_t imm12)
+		{ Put(0x11000000u | (sub ? 0x40000000u : 0) | (s ? 0x20000000u : 0) | (imm12 << 10) | (n << 5) | d); }
+	// opc 0 AND, 1 ORR, 2 EOR, 3 ANDS; inv = BIC/ORN/EON/BICS
+	void Logical(unsigned opc, bool inv, unsigned d, unsigned n, unsigned m, unsigned sh, unsigned amt)
+		{ Put(0x0A000000u | (opc << 29) | (sh << 22) | (inv ? 1u << 21 : 0) | (m << 16) | (amt << 10) | (n << 5) | d); }
+	void AdcSbc(bool sbc, bool s, unsigned d, unsigned n, unsigned m)
+		{ Put(0x1A000000u | (sbc ? 0x40000000u : 0) | (s ? 0x20000000u : 0) | (m << 16) | (n << 5) | d); }
+	void Madd(unsigned d, unsigned n, unsigned m, unsigned a) { Put(0x1B000000u | (m << 16) | (a << 10) | (n << 5) | d); }
+	void MrsNzcv(unsigned t) { Put(0xD53B4200u | t); }
+	void MsrNzcv(unsigned t) { Put(0xD51B4200u | t); }
+	void Br(unsigned n) { Put(0xD61F0000u | (n << 5)); }
+	// loads/stores through [xN] (no offset): kind = the AArch64 opcode with offset 0
+	void Mem(uint32_t kind, unsigned t, unsigned n) { Put(kind | (n << 5) | t); }
+	void MemOff(uint32_t kind, unsigned t, unsigned n, uint32_t scaled) { Put(kind | (scaled << 10) | (n << 5) | t); }
+	};
+
+const uint32_t AA64_LDR = 0xB9400000u, AA64_STR = 0xB9000000u, AA64_LDRB = 0x39400000u, AA64_STRB = 0x39000000u,
+	AA64_LDRH = 0x79400000u, AA64_STRH = 0x79000000u, AA64_LDRSB = 0x39C00000u, AA64_LDRSH = 0x79C00000u;
+
+class Translator
+	{
+public:
+	Translator(const uint32_t* aW, size_t aN, uint32_t aBase) : iW(aW), iN(aN), iBase(aBase) {}
+	XlateResult Run();
+private:
+	const uint32_t* iW; size_t iN; uint32_t iBase;
+	Emitter e;
+	std::vector<size_t> iHostAt;			// guest instruction index -> host instruction index
+	struct Fix { size_t at; uint32_t target; bool cond; };
+	std::vector<Fix> iFix;
+	uint32_t iPc = 0;					// the current instruction's guest address
+
+	[[noreturn]] void Bad(const char* why) { throw Fail{why}; }
+	unsigned R(unsigned r) { if (r == 15) Bad("pc as an operand here"); return r; }
+	void One(uint32_t w);
+	void DataProc(uint32_t w);
+	unsigned Op2(uint32_t w, bool flagsLogical, bool& carryDone);
+	void LoadStore(uint32_t w);
+	void LoadStoreExtra(uint32_t w);
+	void BlockTransfer(uint32_t w);
+	void FixLogicalFlags(unsigned res);
+	};
+
+// The flags of an A32 logical S instruction: N, Z from the result, C from the shifter (already in x17 when it
+// changes), V unchanged. x17 holds the old NZCV (+ the shifter's C); the result's N, Z are put into it.
+void Translator::FixLogicalFlags(unsigned res)
+	{
+	e.Logical(3, false, ZR, res, res, 0, 0);			// ands wzr, wres, wres: N, Z
+	e.MrsNzcv(XS0);
+	e.Put(0xD3400000u | (30u << 16) | (63u << 10) | (XS0 << 5) | XS0);	// lsr x16, x16, #30
+	e.Put(0xB3400000u | (34u << 16) | (1u << 10) | (XS0 << 5) | XS1);	// bfi x17, x16, #30, #2
+	e.MsrNzcv(XS1);
+	}
+
+// Operand 2 of a data-processing instruction as a plain register (w16 when it needs computing). For a logical S
+// instruction (flagsLogical) x17 already holds the old NZCV and the shifter's carry is merged into it here.
+unsigned Translator::Op2(uint32_t w, bool flagsLogical, bool& carryDone)
+	{
+	carryDone = false;
+	if (w & (1u << 25))
+		{
+		const unsigned rot = ((w >> 8) & 0xF) * 2;
+		const uint32_t v = Ror32(w & 0xFF, rot);
+		if (flagsLogical && rot)
+			{
+			if (v >> 31) e.Put(0xB2400000u | (35u << 16) | (0u << 10) | (XS1 << 5) | XS1);	// orr x17, x17, #1<<29
+			else e.Put(0x92400000u | (34u << 16) | (62u << 10) | (XS1 << 5) | XS1);		// and x17, x17, #~(1<<29)
+			carryDone = true;
+			}
+		if (v == 0) return ZR;
+		e.Const(XS0, v);
+		return XS0;
+		}
+	if (w & (1u << 4)) Bad("register-shifted register operand");
+	const unsigned m = w & 0xF, type = (w >> 5) & 3;
+	unsigned amt = (w >> 7) & 0x1F;
+	if (m == 15)
+		{
+		if (type != 0 || amt) Bad("shifted pc operand");
+		e.Const(XS0, iPc + 8);
+		return XS0;
+		}
+	if (type == 3 && amt == 0) Bad("RRX");
+	if ((type == 1 || type == 2) && amt == 0) amt = 32;			// LSR/ASR #32
+	if (flagsLogical && !(type == 0 && amt == 0))
+		{
+		// the shifter's carry out: LSL #n -> bit 32-n; LSR/ASR/ROR #n -> bit n-1
+		const unsigned bit = type == 0 ? 32 - amt : amt - 1;
+		e.Put(0x53000000u | (bit << 16) | (bit << 10) | (m << 5) | XS0);	// ubfx w16, wm, #bit, #1
+		e.Put(0xB3400000u | (35u << 16) | (0u << 10) | (XS0 << 5) | XS1);	// bfi x17, x16, #29, #1
+		carryDone = true;
+		}
+	if (type == 0 && amt == 0) return m;
+	if (amt == 32)
+		{
+		if (type == 1) return ZR;					// LSR #32 = 0
+		amt = 31;						// ASR #32 = ASR #31 (the sign everywhere)
+		}
+	e.Logical(1, false, XS0, ZR, m, type, amt);			// orr w16, wzr, wm, <shift> #amt
+	return XS0;
+	}
+
+void Translator::DataProc(uint32_t w)
+	{
+	const unsigned op = (w >> 21) & 0xF, d = (w >> 12) & 0xF, n = (w >> 16) & 0xF;
+	const bool s = (w >> 20) & 1;
+	const bool logical = op == 0 || op == 1 || op == 8 || op == 9 || op == 12 || op == 13 || op == 14 || op == 15;
+	const bool test = op >= 8 && op <= 11;
+	if (test && !s) Bad("miscellaneous instruction (MRS/MSR/...)");
+	if (d == 15 && !test)
+		{
+		// mov pc, rm = an indirect branch (a return)
+		if (op == 13 && !s && !(w & (1u << 25)) && ((w >> 4) & 0xFF) == 0 && (w & 0xF) != 15) { e.Br(w & 0xF); return; }
+		Bad("data processing into pc");
+		}
+	const bool fl = s && logical;
+	if (fl) e.MrsNzcv(XS1);
+	unsigned rn = ZR;
+	if (op != 13 && op != 15)
+		{
+		if (n == 15)
+			{
+			if (fl) Bad("pc as Rn of a logical S instruction");
+			e.Const(XS1, iPc + 8);
+			rn = XS1;
+			}
+		else rn = n;
+		}
+	bool carry;
+	// add/sub with a small immediate: the immediate form
+	if ((w & (1u << 25)) && (op == 2 || op == 4 || op == 10 || op == 11))
+		{
+		const uint32_t v = Ror32(w & 0xFF, ((w >> 8) & 0xF) * 2);
+		const bool sub = op == 2 || op == 10;
+		const unsigned dd = test ? ZR : d;
+		if (v < 4096) { e.AddSubImm(sub, s, dd, rn, v); return; }
+		if ((-v) < 4096 && v) { e.AddSubImm(!sub, s, dd, rn, -v); if (s) Bad("negated immediate with flags"); return; }
+		}
+	const unsigned m = Op2(w, fl, carry);
+	switch (op)
+		{
+	case 0: e.Logical(0, false, d, rn, m, 0, 0); break;			// AND
+	case 1: e.Logical(2, false, d, rn, m, 0, 0); break;			// EOR
+	case 2: e.AddSubReg(true, s, d, rn, m, 0, 0); break;		// SUB
+	case 3: e.AddSubReg(true, s, d, m, rn, 0, 0); break;		// RSB
+	case 4: e.AddSubReg(false, s, d, rn, m, 0, 0); break;		// ADD
+	case 5: e.AdcSbc(false, s, d, rn, m); break;			// ADC
+	case 6: e.AdcSbc(true, s, d, rn, m); break;			// SBC
+	case 7: e.AdcSbc(true, s, d, m, rn); break;			// RSC
+	case 8: e.Logical(0, false, XS0, rn, m, 0, 0); FixLogicalFlags(XS0); return;	// TST
+	case 9: e.Logical(2, false, XS0, rn, m, 0, 0); FixLogicalFlags(XS0); return;	// TEQ
+	case 10: e.AddSubReg(true, true, ZR, rn, m, 0, 0); return;	// CMP
+	case 11: e.AddSubReg(false, true, ZR, rn, m, 0, 0); return;	// CMN
+	case 12: e.Logical(1, false, d, rn, m, 0, 0); break;		// ORR
+	case 13: e.Logical(1, false, d, ZR, m, 0, 0); break;		// MOV
+	case 14: e.Logical(0, true, d, rn, m, 0, 0); break;		// BIC
+	case 15: e.Logical(1, true, d, ZR, m, 0, 0); break;		// MVN
+		}
+	if (fl) FixLogicalFlags(d);
+	}
+
+// LDR/STR/LDRB/STRB: the effective address in w17, the access through x17
+void Translator::LoadStore(uint32_t w)
+	{
+	const bool reg = (w >> 25) & 1, p = (w >> 24) & 1, u = (w >> 23) & 1, b = (w >> 22) & 1, wb = (w >> 21) & 1, l = (w >> 20) & 1;
+	const unsigned n = (w >> 16) & 0xF, t = (w >> 12) & 0xF;
+	if (reg && (w & (1u << 4))) Bad("media instruction");
+	if (!p && wb) Bad("LDRT/STRT");
+	const bool writeback = !p || wb;
+	if (n == 15)
+		{
+		if (writeback || reg) Bad("pc-relative with writeback or register offset");
+		const uint32_t off = w & 0xFFF;
+		e.Const(XS1, iPc + 8 + (u ? off : -off));
+		}
+	else
+		{
+		unsigned offReg = ZR; uint32_t imm = 0;
+		if (reg)
+			{
+			const unsigned m = R(w & 0xF), type = (w >> 5) & 3; unsigned amt = (w >> 7) & 0x1F;
+			if (type == 3 && amt == 0) Bad("RRX offset");
+			if ((type == 1 || type == 2) && amt == 0) amt = 32;
+			if (type == 0 && amt == 0) offReg = m;
+			else if (amt == 32) { if (type == 1) offReg = ZR; else { e.Logical(1, false, XS0, ZR, m, 2, 31); offReg = XS0; } }
+			else { e.Logical(1, false, XS0, ZR, m, type, amt); offReg = XS0; }
+			}
+		else imm = w & 0xFFF;
+		if (reg) e.AddSubReg(!u, false, XS1, n, offReg, 0, 0);
+		else e.AddSubImm(!u, false, XS1, n, imm);			// w17 = Rn +/- offset
+		if (!p) { e.Logical(1, false, XS0, ZR, n, 0, 0); }		// post-indexed: the access is at Rn (w16)
+		}
+	const unsigned at = (n != 15 && !p) ? XS0 : XS1;
+	if (t == 15)
+		{
+		if (!l || b) Bad("store of pc / byte load of pc");
+		e.Mem(AA64_LDR, XS0 == at ? XS0 : XS0, at);			// w16 = [addr]
+		if (writeback) e.Logical(1, false, n, ZR, XS1, 0, 0);
+		e.Br(XS0);
+		return;
+		}
+	e.Mem(l ? (b ? AA64_LDRB : AA64_LDR) : (b ? AA64_STRB : AA64_STR), t, at);
+	if (writeback && !(l && t == n)) e.Logical(1, false, n, ZR, XS1, 0, 0);	// Rn = w17
+	}
+
+// LDRH/STRH/LDRSB/LDRSH
+void Translator::LoadStoreExtra(uint32_t w)
+	{
+	const bool p = (w >> 24) & 1, u = (w >> 23) & 1, i = (w >> 22) & 1, wb = (w >> 21) & 1, l = (w >> 20) & 1;
+	const unsigned n = (w >> 16) & 0xF, t = R((w >> 12) & 0xF), sh = (w >> 5) & 3;
+	uint32_t kind;
+	if (l) kind = sh == 1 ? AA64_LDRH : sh == 2 ? AA64_LDRSB : AA64_LDRSH;
+	else if (sh == 1) kind = AA64_STRH;
+	else Bad("LDRD/STRD");
+	if (!p && wb) Bad("unprivileged halfword access");
+	const bool writeback = !p || wb;
+	if (n == 15)
+		{
+		if (writeback || !i) Bad("pc-relative halfword with writeback or register offset");
+		const uint32_t off = ((w >> 4) & 0xF0) | (w & 0xF);
+		e.Const(XS1, iPc + 8 + (u ? off : -off));
+		e.Mem(kind, t, XS1);
+		return;
+		}
+	if (i) e.AddSubImm(!u, false, XS1, n, ((w >> 4) & 0xF0) | (w & 0xF));
+	else e.AddSubReg(!u, false, XS1, n, R(w & 0xF), 0, 0);
+	if (!p) e.Logical(1, false, XS0, ZR, n, 0, 0);
+	e.Mem(kind, t, p ? XS1 : XS0);
+	if (writeback && !(l && t == n)) e.Logical(1, false, n, ZR, XS1, 0, 0);
+	}
+
+// LDM/STM: the lowest address in w17, the registers in ascending order at +4 each
+void Translator::BlockTransfer(uint32_t w)
+	{
+	const bool p = (w >> 24) & 1, u = (w >> 23) & 1, s = (w >> 22) & 1, wb = (w >> 21) & 1, l = (w >> 20) & 1;
+	const unsigned n = R((w >> 16) & 0xF), list = w & 0xFFFF;
+	if (s) Bad("LDM/STM with the S bit");
+	if (!list) Bad("empty register list");
+	unsigned cnt = 0;
+	for (unsigned r = 0; r < 16; r++) cnt += (list >> r) & 1;
+	if (!l && (list & 0x8000)) Bad("STM of pc");
+	// start = IA: Rn, IB: Rn + 4, DA: Rn - 4n + 4, DB: Rn - 4n
+	int32_t start = u ? (p ? 4 : 0) : (p ? -(int32_t)(4 * cnt) : -(int32_t)(4 * cnt) + 4);
+	if (start >= 0) e.AddSubImm(false, false, XS1, n, (uint32_t)start);
+	else e.AddSubImm(true, false, XS1, n, (uint32_t)-start);
+	unsigned k = 0;
+	for (unsigned r = 0; r < 16; r++)
+		{
+		if (!((list >> r) & 1)) continue;
+		const unsigned reg = r == 15 ? XS0 : r;
+		e.MemOff(l ? AA64_LDR : AA64_STR, reg, XS1, k);			// [x17, #4k]
+		k++;
+		}
+	if (wb && !(l && ((list >> n) & 1)))
+		{
+		if (u) e.AddSubImm(false, false, n, n, 4 * cnt);
+		else e.AddSubImm(true, false, n, n, 4 * cnt);
+		}
+	if (l && (list & 0x8000)) e.Br(XS0);
+	}
+
+void Translator::One(uint32_t w)
+	{
+	const unsigned cond = w >> 28;
+	if (cond == 0xF) Bad("unconditional instruction space");
+	// B / BL
+	if (((w >> 25) & 7) == 5)
+		{
+		if ((w >> 24) & 1) Bad("BL (calls are rung 2)");
+		const int32_t off = (int32_t)(w << 8) >> 6;
+		iFix.push_back({e.Here(), iPc + 8 + (uint32_t)off, cond != 14});
+		e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
+		return;
+		}
+	size_t skip = 0;
+	if (cond != 14) { skip = e.Here(); e.Put(0x54000000u | (cond ^ 1)); }	// b.<not cond> past it
+	if ((w & 0x0FFFFFF0u) == 0x012FFF10u) e.Br(w & 0xF);			// BX Rm
+	else if ((w & 0x0FC000F0u) == 0x00000090u)				// MUL / MLA
+		{
+		const unsigned d = R((w >> 16) & 0xF), a = R((w >> 12) & 0xF), sreg = R((w >> 8) & 0xF), m = R(w & 0xF);
+		const bool acc = (w >> 21) & 1, s = (w >> 20) & 1;
+		if (s) e.MrsNzcv(XS1);
+		e.Madd(d, m, sreg, acc ? a : ZR);
+		if (s) FixLogicalFlags(d);
+		}
+	else if ((w & 0x0E000090u) == 0x00000090u && ((w >> 5) & 3)) LoadStoreExtra(w);
+	else if (((w >> 26) & 3) == 0) DataProc(w);
+	else if (((w >> 26) & 3) == 1) LoadStore(w);
+	else if (((w >> 25) & 7) == 4) BlockTransfer(w);
+	else Bad("coprocessor / SVC (rung 2)");
+	if (cond != 14)
+		{
+		const int32_t rel = (int32_t)(e.Here() - skip);
+		e.c[skip] |= ((uint32_t)rel & 0x7FFFF) << 5;
+		}
+	}
+
+XlateResult Translator::Run()
+	{
+	XlateResult res;
+	try
+		{
+		for (size_t i = 0; i < iN; i++)
+			{
+			iPc = iBase + 4 * (uint32_t)i;
+			iHostAt.push_back(e.Here());
+			One(iW[i]);
+			}
+		for (const Fix& f : iFix)
+			{
+			if (f.target < iBase || f.target >= iBase + 4 * iN || (f.target & 3))
+				{ iPc = 0; res.errorAt = f.target; throw Fail{"branch out of the function (rung 2)"}; }
+			const int32_t rel = (int32_t)iHostAt[(f.target - iBase) / 4] - (int32_t)f.at;
+			e.c[f.at] |= f.cond ? (((uint32_t)rel & 0x7FFFF) << 5) : ((uint32_t)rel & 0x3FFFFFF);
+			}
+		res.code = e.c;
+		}
+	catch (const Fail& f)
+		{
+		res.error = f.why;
+		if (iPc) res.errorAt = iPc;
+		}
+	return res;
+	}
+
+} // namespace
+
+XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase)
+	{
+	return Translator(aWords, aCount, aBase).Run();
+	}
+
+} // namespace sop64
