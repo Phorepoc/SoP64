@@ -58,5 +58,7 @@ if [ -f "$SRC/img/pheshell.exe" ]; then
   printf -- '--data\n%s\n' "sop64\\pheshell32.exe=$OUT/pheshell32.exe" >> "$OUT/rom.args"
 fi
 rm -f "$OUT/err.txt"; [ -d "$OUT/arm" ] && rm -rf "$OUT/arm"
+# the kernel half of translated execution (docs/design.md): the arm64 image recipe compiles these into the kernel
+echo "$HERE/kernel/sop64_xlate.cpp|$HERE/translator/xlate.cpp:-std=gnu++17" > "$OUT/kernel.addons"
 echo "sop64: $n 32-bit DLLs, $bad left out -> $OUT/rom.args"
 [ "$n" -gt 0 ]

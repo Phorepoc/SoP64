@@ -1,0 +1,297 @@
+// Copyright The Phorepoc Authors
+// SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
+
+// sop64_xlate.cpp -- the kernel half of translated execution (docs/design.md "Translated execution").
+//
+// Compiled into an arm64 kernel as an addon (adaptation-arm64 recipes/kernel.sh PHOREPOC_KERNEL_ADDONS); the kernel
+// reaches it only through two weak hooks (adaptation-arm64 backend/xa_exec.cpp):
+//   Sop64XlateThreadEntry  a 32-bit process's thread is about to enter user mode: decide (once per process) whether it
+//                          runs translated; if so, translate the code segment of its entry point and hand back where
+//                          to enter (the translation) and x30 (the process's trampoline);
+//   Sop64XlateMiss         translated code left its section ("ret" to the trampoline: "svc #0x5A65", w16 = the guest
+//                          target): translate the target's code segment if needed, resume at its translation.
+// Every process that runs translated gets one code chunk (user, executable): page 0 = the trampoline, then each
+// translated section (the translator's position-independent code + its dispatch table) as it is first reached.
+#include <kernel/kern_priv.h>
+#include <kernel/cache.h>
+
+#include "../translator/xlate_core.h"
+
+// the frame el0_sync passes: adaptation-arm64 backend/xa_exec.cpp SA64UserFrame (vectors.S SAVE_EL0, 288 bytes)
+struct SA64UserFrame
+	{
+	TUint64 iX[31];
+	TUint64 iElr;
+	TUint64 iSpsr;
+	TUint64 iSpEl0;
+	TUint64 iTpidrEl0;
+	TUint64 iPad;
+	};
+
+namespace {
+
+const TInt KSop64CapsKey = 0xE7015A64;		// = adaptation-arm64 backend/xa_sop64.cpp, the loader's p64ldr.inl
+const TInt KSop64ModeKey = 0xE7015A65;
+const TInt KSop64CapNative = 1;
+const TInt KSop64ModeAuto = 0, KSop64ModeTranslate = 2;
+const TInt KChunkMax = 64 << 20;			// address space for one process's translations
+const TInt KMaxSections = 96;				// code segments per process
+const TInt KMaxProcesses = 32;
+const TInt KPageSize = 4096;			// the arm64 kernel's page (4 KB granule)
+
+struct TSection
+	{
+	TUint32 iGuest;			// the guest text's run address
+	TUint32 iWords;
+	TLinAddr iHost;			// its translation in the chunk
+	TLinAddr iTable;		// the dispatch table (iWords host byte offsets) in the chunk
+	};
+
+struct TProcessXlate
+	{
+	TUint iProcessId;		// 0 = free
+	TBool iTranslated;		// the per-process decision (made at its first thread)
+	DChunk* iChunk;
+	TLinAddr iBase;			// the chunk's user address
+	TInt iUsed;				// bytes in use (page 0 = the trampoline)
+	TInt iSections;
+	TSection iSection[KMaxSections];
+	};
+
+TProcessXlate TheTable[KMaxProcesses];
+TInt TheNextVictim;
+DMutex* TheLock;
+
+TInt ReadMode(TInt aKey, TInt aDefault)
+	{
+	RPropertyRef p;
+	TInt v = aDefault;
+	const TUid cat = { KUidSystemCategoryValue };
+	if (p.Attach(cat, aKey) == KErrNone)
+		{
+		if (p.Get(v) != KErrNone)
+			v = aDefault;
+		p.Close();
+		}
+	return v;
+	}
+
+TProcessXlate* Find(DProcess* aP, TBool aCreate)
+	{
+	for (TInt i = 0; i < KMaxProcesses; i++)
+		if (TheTable[i].iProcessId == aP->iId)
+			return &TheTable[i];
+	if (!aCreate)
+		return NULL;
+	for (TInt i = 0; i < KMaxProcesses; i++)
+		if (!TheTable[i].iProcessId)
+			{ memclr(&TheTable[i], sizeof(TProcessXlate)); TheTable[i].iProcessId = aP->iId; return &TheTable[i]; }
+	// full: reuse an entry (its process has most likely exited: its chunk went with it)
+	TProcessXlate* x = &TheTable[TheNextVictim];
+	TheNextVictim = (TheNextVictim + 1) % KMaxProcesses;
+	memclr(x, sizeof(TProcessXlate));
+	x->iProcessId = aP->iId;
+	return x;
+	}
+
+// commits aBytes more in the chunk (page multiples); the user address of the new space
+TLinAddr Grow(TProcessXlate& aX, TInt aBytes)
+	{
+	aBytes = (aBytes + KPageSize - 1) & ~(KPageSize - 1);
+	if (aX.iUsed + aBytes > KChunkMax || aX.iChunk->Adjust(aX.iUsed + aBytes) != KErrNone)
+		return 0;
+	const TLinAddr a = aX.iBase + aX.iUsed;
+	aX.iUsed += aBytes;
+	return a;
+	}
+
+TInt CreateChunk(TProcessXlate& aX, DProcess* aP)
+	{
+	SChunkCreateInfo info;
+	info.iGlobal = EFalse;
+	info.iAtt = TChunkCreate::ENormal;
+	info.iForceFixed = EFalse;
+	info.iOperations = SChunkCreateInfo::EAdjust | SChunkCreateInfo::EAdd;
+	info.iRunAddress = 0;
+	info.iType = EUserSelfModCode;
+	info.iMaxSize = KChunkMax;
+	info.iInitialBottom = 0;
+	info.iInitialTop = 0;
+	info.iPreallocated = 0;
+	info.iClearByte = 0;
+	_LIT(KName, "Sop64Xlate");
+	info.iName.Set(KName);
+	info.iOwner = aP;
+	DChunk* c = NULL;
+	TLinAddr run = 0;
+	TInt r = aP->NewChunk(c, info, run);
+	if (r != KErrNone)
+		{
+		if (c)
+			c->Close(NULL);
+		return r;
+		}
+	aX.iChunk = c;
+	aX.iBase = (TLinAddr)c->Base(aP);
+	aX.iUsed = 0;
+	// page 0: the trampoline every translated section returns to (x30): svc #0x5A65, then brk should it fall through
+	const TLinAddr t = Grow(aX, KPageSize);
+	if (!t)
+		return KErrNoMemory;
+	const TUint32 tramp[2] = { 0xD4000001u | (0x5A65u << 5), 0xD4200000u };
+	kumemput((TAny*)t, tramp, sizeof(tramp));
+	Cache::IMB_Range(t, sizeof(tramp));
+	return KErrNone;
+	}
+
+void Trap(void*, uint32_t aPc, const char* aWhy)
+	{
+	(void)aPc; (void)aWhy;	// counted in XlateOut; one line per section is printed instead
+	}
+
+// the section of aGuest: found, or translated now (its code segment's text)
+const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
+	{
+	for (TInt i = 0; i < aX.iSections; i++)
+		{
+		const TSection& s = aX.iSection[i];
+		if (aGuest - s.iGuest < 4 * s.iWords)
+			return &s;
+		}
+	if (aX.iSections == KMaxSections)
+		return NULL;
+	DCodeSeg::Wait();
+	DCodeSeg* cs = Kern::CodeSegFromAddress(aGuest, aP);
+	const TUint32 base = cs ? (TUint32)cs->iRunAddress : 0, size = cs ? cs->iSize : 0;
+	DCodeSeg::Signal();
+	if (!cs || !size)
+		return NULL;
+	const TUint32 words = size / 4;
+	// the guest text (read in this process: the current one), then the translator's arena
+	const TInt arenaBytes = (TInt)words * 64 + 65536;
+	TUint8* buf = (TUint8*)Kern::Alloc(4 * words + arenaBytes);
+	if (!buf)
+		return NULL;
+	kumemget(buf, (const TAny*)(TLinAddr)base, 4 * words);
+	sop64::XlateOut out;
+	out.trap = &Trap;
+	const TInt r = sop64::TranslateA32Raw((const uint32_t*)buf, words, base, buf + 4 * words, arenaBytes, out);
+	const TSection* res = NULL;
+	if (r == 0)
+		{
+		const TInt bytes = (TInt)out.codeWords * 4;
+		const TLinAddr host = Grow(aX, bytes);
+		if (host)
+			{
+			kumemput((TAny*)host, out.code, bytes);
+			Cache::IMB_Range(host, bytes);
+			TSection& s = aX.iSection[aX.iSections++];
+			s.iGuest = base;
+			s.iWords = words;
+			s.iHost = host;
+			s.iTable = host + bytes - 4 * words;
+			res = &s;
+			Kern::Printf("[sop64] translated %08x+%x -> %08x (%d host bytes, %d traps%s%s)", base, size, (TUint)host,
+				bytes, (TInt)out.untranslated, out.error ? ": first " : "", out.error ? out.error : "");
+			}
+		}
+	else
+		Kern::Printf("[sop64] translation of %08x+%x failed: %d", base, size, r);
+	Kern::Free(buf);
+	return res;
+	}
+
+// the host address of guest aGuest's translation (0 = none)
+TLinAddr HostOf(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
+	{
+	if (aGuest & 3)
+		return 0;			// Thumb (bit 0) or misaligned: not translated
+	const TSection* s = Section(aX, aP, aGuest);
+	if (!s)
+		return 0;
+	TUint32 off = 0;
+	kumemget(&off, (const TAny*)(s->iTable + (aGuest - s->iGuest)), 4);
+	return s->iHost + off;
+	}
+
+void Lock()
+	{
+	if (!TheLock)
+		{
+		DMutex* m = NULL;
+		_LIT(KLock, "Sop64Xlate");
+		if (Kern::MutexCreate(m, KLock, KMutexOrdGeneral0) == KErrNone)
+			{
+			if (__sync_val_compare_and_swap(&TheLock, (DMutex*)NULL, m) != NULL)
+				m->Close(NULL);
+			}
+		}
+	Kern::MutexWait(*TheLock);
+	}
+
+void Unlock()
+	{
+	Kern::MutexSignal(*TheLock);
+	}
+
+} // namespace
+
+extern "C" TInt Sop64XlateThreadEntry(DThread* aT, TUint32 aGuestPc, TUint32 /*aGuestSp*/, TUint64* aHostPc, TUint64* aLr)
+	{
+	DProcess* p = aT->iOwningProcess;
+	NKern::ThreadEnterCS();
+	Lock();
+	TProcessXlate* x = Find(p, EFalse);
+	if (!x)
+		{
+		// the decision, once per process: Translate, or Auto on a SoC without native AArch32
+		const TInt mode = ReadMode(KSop64ModeKey, KSop64ModeAuto);
+		const TInt caps = ReadMode(KSop64CapsKey, KSop64CapNative);
+		x = Find(p, ETrue);
+		x->iTranslated = mode == KSop64ModeTranslate || (mode == KSop64ModeAuto && !(caps & KSop64CapNative));
+		if (x->iTranslated && CreateChunk(*x, p) != KErrNone)
+			{
+			Kern::Printf("[sop64] no translation chunk: native AArch32");
+			x->iTranslated = EFalse;
+			}
+		}
+	TInt r = KErrNotSupported;
+	if (x->iTranslated)
+		{
+		const TLinAddr h = HostOf(*x, p, aGuestPc);
+		if (h)
+			{
+			*aHostPc = h;
+			*aLr = x->iBase;		// the trampoline
+			r = KErrNone;
+			}
+		}
+	Unlock();
+	NKern::ThreadLeaveCS();
+	return r;
+	}
+
+extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
+	{
+	DProcess* p = TheCurrentThread->iOwningProcess;
+	const TUint32 target = (TUint32)aF->iX[16];
+	NKern::ThreadEnterCS();
+	Lock();
+	TInt r = KErrNotFound;
+	TProcessXlate* x = Find(p, EFalse);
+	if (x && x->iTranslated)
+		{
+		const TLinAddr h = HostOf(*x, p, target);
+		if (h)
+			{
+			aF->iElr = h;
+			aF->iX[30] = x->iBase;
+			r = KErrNone;
+			}
+		}
+	Unlock();
+	NKern::ThreadLeaveCS();
+	if (r != KErrNone)
+		Kern::Printf("[sop64] translated code went to %08x: no translation", target);
+	return r;
+	}
