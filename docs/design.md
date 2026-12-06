@@ -42,10 +42,13 @@ the image pins (`recipes/prepare.sh`) and placed in the image at `Z:\sop64\`.
 
 ## Translated execution (the plan for the next rungs)
 
-- **Runtime**: a small AArch64 runtime is mapped into every translated 32-bit process. A thread of such a process
-  starts in the runtime (the kernel enters it in AArch64 state with the guest entry address and the guest registers),
-  not in AArch32. The runtime translates code sections (whole E32Image code sections, ahead of first use; the result
-  is cached per code segment) and enters translated code with the guest state in x0-x14.
+- **Where the translator runs**: in the kernel. Its core (`translator/xlate.cpp`) needs no library, and the kernel
+  already knows every code segment (run address, size, relocated code). A translated code section is mapped into the
+  process like a vDSO (a code chunk, user read/execute). The kernel side is this repository's `kernel/` sources,
+  compiled into the arm64 kernel through adaptation-arm64's `PHOREPOC_KERNEL_ADDONS` behind weak hooks (the kernel
+  layer never names this repository).
+- **Thread start**: a translated process's thread enters AArch64 EL0 at its entry point's translation, x30 = the
+  section's trampoline (`svc #0x5A65`: "dispatch miss", w16 = the guest address the guest went to).
 - **Exec calls**: a translated A32 `svc #n` becomes `mov w16, #n; svc #<SoP64 marker>`. For a SoP64 process the
   kernel hands such a call to the same 32-bit exec handling the native path uses (guest registers in x0-x14 of the
   exception frame, the exec number from w16 instead of the instruction at ELR-4).
