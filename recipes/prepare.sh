@@ -29,7 +29,7 @@ n=0; bad=0; : > "$OUT/rom.args"
 for f in "$SRC"/*.dll; do
   b=$(basename "$f"); case "$skip" in *" $b "*) continue;; esac
   if python3 "$HERE/tools/bin32.py" "$f" "$OUT/bin32/$b" 2> "$OUT/err.txt"; then
-    printf -- '--data\nsop64\bin32\%s=%s\n' "$b" "$OUT/bin32/$b" >> "$OUT/rom.args"; n=$((n + 1))
+    printf -- '--data\n%s\n' "sop64\\bin32\\$b=$OUT/bin32/$b" >> "$OUT/rom.args"; n=$((n + 1))
   else
     echo "sop64: $b left out: $(tail -n 1 "$OUT/err.txt")"; bad=$((bad + 1))
   fi
