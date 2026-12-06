@@ -1,0 +1,32 @@
+# SoP64
+
+SoP64 runs 32-bit ARM Symbian apps (SIS packages built for ARMv5/ARMv6/ARMv7 phones) on the 64-bit (arm64, LP64)
+edition of Phorepoc OS.
+
+Two execution paths:
+
+- **Native AArch32**: on SoCs whose cores still run AArch32 at EL0 (for example the Allwinner A64 in the PinePhone), the
+  app's own code runs directly on the CPU. The 64-bit kernel converts only at the boundary: executive calls, descriptors,
+  IPC payloads and HAL structures that hold pointers.
+- **Translation**: on SoCs without AArch32 (current Snapdragon and other ARMv9 parts), AArch32 code is translated to A64.
+  This is the main path for most phones; native AArch32 is the fast path where it exists.
+
+On devices that support both, Developer options select **Auto**, **Native** or **Translate** per device, for
+benchmarking the two paths against each other and for diagnosing an SoC that behaves differently.
+
+## Status
+
+- Native AArch32 path: real 32-bit apps run on the PinePhone arm64 image (Calculator; SkyForce Reloaded installs from
+  its signed SIS and plays). The kernel side lives in Phorepoc `adaptation-arm64` and `kernel-lp64`; the loader and
+  descriptor handling in `core`.
+- Translation: not started.
+
+## Layout
+
+This repository holds the SoP64 components that are not part of the kernel or the core OS: the translator, the
+32-bit runtime payload recipe (derived from the released 32-bit Phorepoc image) and the documentation.
+
+## Licence
+
+Copyright The Phorepoc Authors. EPL-2.0 OR GPL-2.0-or-later; see NOTICE and LICENSES/.
+Third-party apps and SIS packages are never part of this repository.
