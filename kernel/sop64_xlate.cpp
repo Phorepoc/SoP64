@@ -157,6 +157,44 @@ void Trap(void*, uint32_t aPc, const char* aWhy)
 	(void)aPc; (void)aWhy;	// counted in XlateOut; one line per section is printed instead
 	}
 
+// the translator's working buffer: the kernel heap, or past 1 MB (a big DLL wants tens of MB in one piece) a
+// kernel-mapped chunk of its own, committed for this translation and closed after it
+TUint8* BufAlloc(TInt aBytes, DChunk*& aChunk)
+	{
+	aChunk = NULL;
+	if (aBytes <= (1 << 20))
+		return (TUint8*)Kern::Alloc(aBytes);
+	const TInt size = (aBytes + KPageSize - 1) & ~(KPageSize - 1);
+	TChunkCreateInfo info;
+	info.iType = TChunkCreateInfo::ESharedKernelSingle;
+	info.iMaxSize = size;
+	info.iMapAttr = EMapAttrCachedMax;
+	info.iOwnsMemory = ETrue;
+	TLinAddr lin = 0;
+	TUint32 attr = 0;
+	if (Kern::ChunkCreate(info, aChunk, lin, attr) != KErrNone)
+		{
+		aChunk = NULL;
+		return NULL;
+		}
+	if (Kern::ChunkCommit(aChunk, 0, size) != KErrNone)
+		{
+		Kern::ChunkClose(aChunk);
+		aChunk = NULL;
+		return NULL;
+		}
+	return (TUint8*)lin;
+	}
+
+void BufFree(TUint8* aBuf, DChunk*& aChunk)
+	{
+	if (aChunk)
+		Kern::ChunkClose(aChunk);
+	else
+		Kern::Free(aBuf);
+	aChunk = NULL;
+	}
+
 // the section of aGuest (aThumb: its Thumb translation): found, or translated now (its code segment's text)
 const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool aThumb)
 	{
@@ -194,12 +232,14 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 	// (-1 = the arena was too small: again with twice the arena, up to 4 times)
 	TInt arenaBytes = (TInt)words * (aThumb ? 128 : 64) + 65536;
 	TUint8* buf = NULL;
+	DChunk* bufChunk = NULL;
 	sop64::XlateOut out;
 	TInt r = -1;
 	for (TInt attempt = 0; attempt < 4 && r == -1; attempt++, arenaBytes *= 2)
 		{
-		Kern::Free(buf);
-		buf = (TUint8*)Kern::Alloc(4 * words + arenaBytes);
+		if (buf)
+			BufFree(buf, bufChunk);
+		buf = BufAlloc(4 * words + arenaBytes, bufChunk);
 		if (!buf)
 			{
 			Kern::Printf("[sop64] no memory to translate %08x+%x (%d bytes)", base, size, 4 * words + arenaBytes);
@@ -235,7 +275,7 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 		}
 	else
 		Kern::Printf("[sop64] translation of %08x+%x failed: %d", base, size, r);
-	Kern::Free(buf);
+	BufFree(buf, bufChunk);
 	return res;
 	}
 
