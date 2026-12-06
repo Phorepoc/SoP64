@@ -27,11 +27,24 @@ if [ -z "$SRC" ]; then
   id=$(docker create "$ref" true); docker cp "$id:/build/arm/img/." "$SRC/img/"; docker cp "$id:/build/arm/device/." "$SRC/device/"; docker rm "$id" >/dev/null
   echo "sop64: 32-bit images from $ref"
 fi
+# Variants: <name>_sop64.dll (core's SoP64 twins: the LP64 servers' shared layouts) wins over <name>_nga.dll (the NGA
+# twin: this set runs against the 64-bit image's NGA window server), which wins over <name>.dll; each is staged under
+# the plain name.
+pick() {	# <dir> <plain name> -> the file to stage
+  local base="${2%.dll}"
+  for v in "${base}_sop64.dll" "${base}_nga.dll" "$2"; do [ -f "$1/$v" ] && { echo "$1/$v"; return; }; done
+}
 root=" euser.dll efsrv.dll hal.dll econs.dll "
 n=0; bad=0; : > "$OUT/rom.args"
 for f in "$SRC"/img/*.dll "$SRC"/device/euser.dll "$SRC"/device/efsrv.dll "$SRC"/device/hal.dll; do
   b=$(basename "$f"); d="bin32\\"; case "$root" in *" $b "*) d="";; esac
   case "$f" in */img/euser.dll|*/img/efsrv.dll|*/img/hal.dll) continue;; esac
+  case "$b" in *_sop64.dll|*_nga.dll)		# a twin: staged under the plain name (with the plain DLL, or alone)
+    p="${b%_sop64.dll}"; p="${p%_nga.dll}"; p="${p%.dll}.dll"; [ "$p" = "$b" ] && p="${b%_nga.dll}.dll"
+    [ -f "$SRC/img/$p" ] && continue
+    [ "$(pick "$SRC/img" "$p")" = "$f" ] || continue; b="$p";;
+  esac
+  case "$f" in */img/*) [ -f "$SRC/img/$b" ] && f=$(pick "$SRC/img" "$b");; esac
   if python3 "$HERE/tools/bin32.py" "$f" "$OUT/bin32/$b" 2> "$OUT/err.txt"; then
     printf -- '--data\n%s\n' "sop64\\$d$b=$OUT/bin32/$b" >> "$OUT/rom.args"; n=$((n + 1))
   else
