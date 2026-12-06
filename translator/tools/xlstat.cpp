@@ -7,6 +7,7 @@
 #include "xlate.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -63,7 +64,13 @@ int main(int argc, char** argv)
 		for (const auto& t : r.traps)
 			{
 			const char k = kind[(t.first - c.addr) / 4];
-			if (k == 'a') why[t.second]++;
+			if (k == 'a')
+				{
+				why[t.second]++;
+				static std::map<std::string, int> shown;
+				if (getenv("XLSTAT_SAMPLE") && shown[t.second]++ < 4)
+					printf("  sample %-40s %08x at %08x\n", t.second.c_str(), w[(t.first - c.addr) / 4], t.first);
+				}
 			}
 		size_t fa = 0, ft = 0, fd = 0;
 		for (char k : kind) (k == 'a' ? fa : k == 't' ? ft : fd)++;

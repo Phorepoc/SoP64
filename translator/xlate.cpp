@@ -436,6 +436,45 @@ void Translator::One(uint32_t w)
 		e.MsrNzcv(XS0);
 		}
 	else if ((w & 0x0E000090u) == 0x00000090u && ((w >> 5) & 3)) LoadStoreExtra(w);
+	else if ((w & 0x0FFFFF00u) == 0x0320F000u) {}					// NOP / YIELD / WFE / WFI / SEV hints: nothing
+	else if ((w & 0x0FB00000u) == 0x03000000u)				// MOVW / MOVT
+		{
+		const unsigned d = R((w >> 12) & 0xF); const uint32_t imm = ((w >> 4) & 0xF000) | (w & 0xFFF);
+		if (w & (1u << 22)) e.Put(0x72A00000u | (imm << 5) | d);		// movk wd, #imm, lsl 16
+		else e.Put(0x52800000u | (imm << 5) | d);				// movz wd, #imm
+		}
+	else if ((w & 0x0F8003F0u) == 0x06800070u)				// SXT[AB]B/H, UXT[AB]B/H (rotated; Rn != pc = add)
+		{
+		const unsigned op = (w >> 20) & 7, n = (w >> 16) & 0xF, m = R(w & 0xF), rot = ((w >> 10) & 3) * 8;
+		const unsigned d = n == 15 ? R((w >> 12) & 0xF) : XS0, dd = R((w >> 12) & 0xF);
+		unsigned src = m;
+		if (rot) { e.Put(0x13800000u | (m << 16) | (rot << 10) | (m << 5) | XS0); src = XS0; }	// ror w16, wm, #rot
+		switch (op)
+			{
+		case 2: e.Put(0x13001C00u | (src << 5) | d); break;			// sxtb
+		case 3: e.Put(0x13003C00u | (src << 5) | d); break;			// sxth
+		case 6: e.Put(0x53001C00u | (src << 5) | d); break;			// uxtb
+		case 7: e.Put(0x53003C00u | (src << 5) | d); break;			// uxth
+		default: Bad("extend of a pair (SXTB16/UXTB16)");
+			}
+		if (n != 15) e.AddSubReg(false, false, dd, n, XS0, 0, 0);		// the A forms: + Rn
+		}
+	else if ((w & 0x0FA00070u) == 0x07A00050u)				// SBFX / UBFX
+		{
+		const unsigned d = R((w >> 12) & 0xF), n = R(w & 0xF), lsb = (w >> 7) & 0x1F, wm1 = (w >> 16) & 0x1F;
+		const unsigned msb = lsb + wm1; if (msb > 31) Bad("bit field past bit 31");
+		e.Put(((w >> 22) & 1 ? 0x53000000u : 0x13000000u) | (lsb << 16) | (msb << 10) | (n << 5) | d);	// ubfm/sbfm wd, wn, #lsb, #msb
+		}
+	else if ((w & 0x0FE00070u) == 0x07C00010u)				// BFI / BFC
+		{
+		const unsigned d = R((w >> 12) & 0xF), n = w & 0xF, lsb = (w >> 7) & 0x1F, msb = (w >> 16) & 0x1F;
+		if (msb < lsb) Bad("BFI with msb < lsb");
+		const unsigned width = msb - lsb + 1;
+		e.Put(0x33000000u | (((32 - lsb) & 31) << 16) | ((width - 1) << 10) | ((n == 15 ? ZR : n) << 5) | d);	// bfi wd, wn|wzr
+		}
+	else if ((w & 0x0FFF0FF0u) == 0x06BF0F30u) e.Put(0x5AC00800u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV
+	else if ((w & 0x0FFF0FF0u) == 0x06BF0FB0u) e.Put(0x5AC00400u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV16
+	else if ((w & 0x0FFF0FF0u) == 0x06FF0F30u) e.Put(0x5AC00000u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// RBIT
 	else if (((w >> 26) & 3) == 0) DataProc(w);
 	else if (((w >> 26) & 3) == 1) LoadStore(w);
 	else if (((w >> 25) & 7) == 4) BlockTransfer(w);
@@ -444,7 +483,18 @@ void Translator::One(uint32_t w)
 		e.Const(XS0, w & 0xFFFFFFu);
 		e.Put(0xD4000001u | (KSvcMarker << 5));				// svc #KSvcMarker
 		}
-	else Bad("coprocessor (VFP: a later rung)");
+	else
+		{
+		const unsigned cp = (w >> 8) & 0xF;
+		if (cp == 15) Bad((w & 0x0F100010u) == 0x0E100010u ? "cp15 read (MRC p15)" : "cp15 other");
+		if (cp == 10 || cp == 11)
+			{
+			if (((w >> 24) & 0xF) == 0xE && !(w & 0x10)) Bad("VFP data processing");
+			if (((w >> 25) & 7) == 6) Bad("VFP load/store");
+			Bad("VFP register transfer");
+			}
+		Bad("coprocessor (other)");
+		}
 	if (cond != 14)
 		{
 		const int32_t rel = (int32_t)(e.Here() - skip);
