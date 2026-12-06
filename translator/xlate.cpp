@@ -83,6 +83,12 @@ private:
 	void ToDispatch() { BranchTo(iDispatch); }			// w16 = the guest target
 	void IndirectTo(unsigned r) { e.Logical(1, false, XS0, ZR, r, 0, 0); ToDispatch(); }
 	void Stubs();
+	// VFP (VFPv2/v3-D16): guest d0-d15 in host v0-v15 (the low 64 bits); single s2n = lane 0, s2n+1 = lane 1 of v n.
+	// v27-v30 scratch; v31.s[0] = the FPSCR flags of the last compare (VMRS APSR_nzcv reads them).
+	void Vfp(uint32_t w);
+	unsigned VReadS(unsigned s, unsigned tmp);		// a guest single as a host scalar register (s<k> view)
+	void VWriteS(unsigned s, unsigned from);		// host s<from> -> guest single s
+	void VAddr(uint32_t w, unsigned n, bool u, uint32_t off);	// x17 = the VLDR/VSTR address
 	};
 
 // The flags of an A32 logical S instruction: N, Z from the result, C from the shifter (already in x17 when it
@@ -487,12 +493,8 @@ void Translator::One(uint32_t w)
 		{
 		const unsigned cp = (w >> 8) & 0xF;
 		if (cp == 15) Bad((w & 0x0F100010u) == 0x0E100010u ? "cp15 read (MRC p15)" : "cp15 other");
-		if (cp == 10 || cp == 11)
-			{
-			if (((w >> 24) & 0xF) == 0xE && !(w & 0x10)) Bad("VFP data processing");
-			if (((w >> 25) & 7) == 6) Bad("VFP load/store");
-			Bad("VFP register transfer");
-			}
+		if (cp == 10 || cp == 11) Vfp(w);
+		else
 		Bad("coprocessor (other)");
 		}
 	if (cond != 14)
@@ -527,6 +529,213 @@ void Translator::Stubs()
 	e.AddSubReg(false, false, XS0, XS0, XS1, 0, 0);				// w16 += base
 	iExit = e.Here();
 	e.Put(0xD65F03C0u);							// ret
+	}
+
+unsigned Translator::VReadS(unsigned s, unsigned tmp)
+	{
+	if (!(s & 1)) return s >> 1;
+	e.Put(0x6E000400u | ((0u << 3 | 4u) << 16) | ((1u << 2) << 11) | ((s >> 1) << 5) | tmp);	// ins vtmp.s[0], vn.s[1]
+	return tmp;
+	}
+
+void Translator::VWriteS(unsigned s, unsigned from)
+	{
+	e.Put(0x6E000400u | ((((s & 1) << 3) | 4u) << 16) | (0u << 11) | (from << 5) | (s >> 1));	// ins vn.s[lane], vfrom.s[0]
+	}
+
+void Translator::VAddr(uint32_t w, unsigned n, bool u, uint32_t off)
+	{
+	(void)w;
+	if (n == 15) { e.Const(XS1, ((iPc + 8) & ~3u) + (u ? off : -off)); return; }
+	if (off >= 4096) Bad("VFP offset");
+	e.AddSubImm(!u, false, XS1, n, off);
+	}
+
+void Translator::Vfp(uint32_t w)
+	{
+	const bool dbl = (w >> 8) & 1;
+	const unsigned Vd = (w >> 12) & 0xF, D = (w >> 22) & 1, Vn = (w >> 16) & 0xF, N = (w >> 7) & 1, Vm = w & 0xF, M = (w >> 5) & 1;
+	const unsigned sd = Vd << 1 | D, sn = Vn << 1 | N, sm = Vm << 1 | M;		// single numbers
+	const unsigned dd = D << 4 | Vd, dn = N << 4 | Vn, dm = M << 4 | Vm;		// double numbers
+	const uint32_t T = dbl ? 0x400000u : 0;					// the AArch64 type bit (double)
+	const unsigned V30 = 30, V31 = 31;
+	// ---- register transfers
+	if ((w & 0x0FE00F7Fu) == 0x0E000A10u)						// VMOV core <-> single
+		{
+		const unsigned rt = R((w >> 12) & 0xF);
+		if ((w >> 20) & 1) { const unsigned h = VReadS(sn, V30); e.Put(0x1E260000u | (h << 5) | rt); }	// fmov wt, s
+		else { e.Put(0x1E270000u | (rt << 5) | V30); VWriteS(sn, V30); }
+		return;
+		}
+	if ((w & 0x0FE00FD0u) == 0x0C400B10u)						// VMOV two core <-> double
+		{
+		const unsigned rt = R((w >> 12) & 0xF), rt2 = R((w >> 16) & 0xF);
+		if (dm > 15) Bad("VFP d16-d31");
+		if ((w >> 20) & 1)
+			{
+			e.Put(0x9E660000u | (dm << 5) | XS0);					// fmov x16, dm
+			e.Logical(1, false, rt, ZR, XS0, 0, 0);				// rt = low
+			e.Put(0xD3400000u | (32u << 16) | (63u << 10) | (XS0 << 5) | rt2);	// rt2 = high
+			}
+		else
+			{
+			e.Logical(1, false, XS0, ZR, rt, 0, 0);
+			e.Put(0xB3400000u | (32u << 16) | (31u << 10) | (rt2 << 5) | XS0);	// bfi x16, xrt2, #32, #32
+			e.Put(0x9E670000u | (XS0 << 5) | dm);					// fmov dm, x16
+			}
+		return;
+		}
+	if ((w & 0x0FFF0FFFu) == 0x0EF10A10u)						// VMRS APSR_nzcv, FPSCR
+		{
+		e.Put(0x0E003C00u | (4u << 16) | (V31 << 5) | XS0);			// umov w16, v31.s[0]
+		e.MsrNzcv(XS0);
+		return;
+		}
+	if ((w & 0x0FFF0F1Fu) == 0x0EF10A10u)						// VMRS rt, FPSCR: the flags only
+		{
+		e.Put(0x0E003C00u | (4u << 16) | (V31 << 5) | R((w >> 12) & 0xF));
+		return;
+		}
+	if ((w & 0x0FFF0F1Fu) == 0x0EE10A10u) return;				// VMSR FPSCR: rounding mode/traps not modelled
+	// ---- loads and stores
+	if (((w >> 25) & 7) == 6)
+		{
+		const bool p = (w >> 24) & 1, u = (w >> 23) & 1, wb = (w >> 21) & 1, l = (w >> 20) & 1;
+		const unsigned n = (w >> 16) & 0xF, imm8 = w & 0xFF;
+		if (p && !wb)							// VLDR / VSTR
+			{
+			VAddr(w, n, u, imm8 * 4);
+			if (dbl) { if (dd > 15) Bad("VFP d16-d31"); e.Mem(l ? 0xFD400000u : 0xFD000000u, dd, XS1); }
+			else if (l) { e.Mem(0xBD400000u, V30, XS1); VWriteS(sd, V30); }
+			else e.Mem(0xBD000000u, VReadS(sd, V30), XS1);
+			return;
+			}
+		// VLDM / VSTM: IA (P=0 U=1), DB with writeback (P=1 U=0 W=1)
+		if (n == 15) Bad("VLDM/VSTM on pc");
+		if (p == u) Bad("VLDM/VSTM mode");
+		const unsigned words = imm8, regs = dbl ? imm8 / 2 : imm8;
+		if (u) e.AddSubImm(false, false, XS1, n, 0); else e.AddSubImm(true, false, XS1, n, 4 * words);
+		for (unsigned k = 0; k < regs; k++)
+			{
+			if (dbl) { const unsigned r = dd + k; if (r > 15) Bad("VFP d16-d31"); e.MemOff(l ? 0xFD400000u : 0xFD000000u, r, XS1, k); }
+			else
+				{
+				const unsigned s = sd + k;
+				if (l) { e.MemOff(0xBD400000u, V30, XS1, k); VWriteS(s, V30); }
+				else e.MemOff(0xBD000000u, VReadS(s, V30), XS1, k);
+				}
+			}
+		if (wb) e.AddSubImm(!u, false, n, n, 4 * words);
+		return;
+		}
+	if (((w >> 24) & 0xF) != 0xE || (w & 0x10)) Bad("VFP register transfer (other)");
+	// ---- data processing
+	const unsigned opc1 = ((w >> 21) & 4) | ((w >> 20) & 3), b6 = (w >> 6) & 1;
+	auto D16 = [&](unsigned r) { if (r > 15) Bad("VFP d16-d31"); return r; };
+	auto rd = [&](unsigned tmp) { return dbl ? D16(dd) : VReadS(sd, tmp); };
+	auto rn = [&]() { return dbl ? D16(dn) : VReadS(sn, 28); };
+	auto rm = [&]() { return dbl ? D16(dm) : VReadS(sm, 29); };
+	const unsigned out = dbl ? dd : V30;					// where the result is computed					// where the result is computed
+	auto done = [&]() { if (!dbl) VWriteS(sd, V30); };
+	auto op3 = [&](uint32_t base, unsigned d, unsigned n, unsigned m) { e.Put(base | T | (m << 16) | (n << 5) | d); };
+	auto op2 = [&](uint32_t base, unsigned d, unsigned n) { e.Put(base | T | (n << 5) | d); };
+	if (opc1 != 7)
+		{
+		if (dbl) D16(dd);
+		const unsigned n = rn(), m = rm();
+		switch (opc1)
+			{
+		case 0: case 1:							// VMLA/VMLS, VNMLS/VNMLA: separate multiply and add (A32 rounds twice)
+			{
+			const unsigned acc = rd(27);
+			op3(0x1E200800u, V30 == out ? 29 : 30, n, m);			// tmp = n * m (v29 for singles: the result goes through v30)
+			const unsigned tmp = V30 == out ? 29 : 30;
+			if (opc1 == 0) op3(b6 ? 0x1E203800u : 0x1E202800u, out, acc, tmp);	// d +/- tmp
+			else if (!b6) op3(0x1E203800u, out, tmp, acc);			// VNMLS: tmp - d
+			else { op3(0x1E202800u, out, acc, tmp); op2(0x1E214000u, out, out); }	// VNMLA: -(d + tmp)
+			break;
+			}
+		case 2: op3(b6 ? 0x1E208800u : 0x1E200800u, out, n, m); break;	// VMUL / VNMUL
+		case 3: op3(b6 ? 0x1E203800u : 0x1E202800u, out, n, m); break;	// VADD / VSUB
+		case 4: if (b6) Bad("VFP data processing (opc1 4)"); op3(0x1E201800u, out, n, m); break;	// VDIV
+		default: Bad("VFP data processing (VFMA, ...)");
+			}
+		done();
+		return;
+		}
+	{
+	const unsigned o2 = (w >> 16) & 0xF;
+	const bool singleDest = !b6 ? false : ((o2 == 7 && dbl) || o2 == 12 || o2 == 13);
+	if (dbl && !singleDest) D16(dd);
+	}
+	if (!b6)								// VMOV immediate: AArch64 FMOV takes the same 8-bit form
+		{
+		const uint32_t imm8 = ((w >> 12) & 0xF0) | (w & 0xF);
+		e.Put(0x1E201000u | T | (imm8 << 13) | out);
+		done();
+		return;
+		}
+	const unsigned opc2 = (w >> 16) & 0xF, b7 = (w >> 7) & 1;
+	switch (opc2)
+		{
+	case 0: op2(b7 ? 0x1E20C000u : 0x1E204000u, out, rm()); done(); return;	// VABS / VMOV
+	case 1: op2(b7 ? 0x1E21C000u : 0x1E214000u, out, rm()); done(); return;	// VSQRT / VNEG
+	case 4: case 5:							// VCMP(E) [with zero]
+		{
+		const unsigned a = rd(27);
+		e.MrsNzcv(XS1);
+		if (opc2 == 5) e.Put(0x1E202008u | T | (b7 ? 0x10u : 0) | (a << 5));
+		else e.Put(0x1E202000u | T | (b7 ? 0x10u : 0) | (rm() << 16) | (a << 5));
+		e.MrsNzcv(XS0);
+		e.MsrNzcv(XS1);
+		e.Put(0x4E001C00u | (4u << 16) | (XS0 << 5) | V31);		// mov v31.s[0], w16
+		return;
+		}
+	case 7:								// VCVT between single and double
+		if (!b7) Bad("VFP opc2 7");
+		if (dbl) { e.Put(0x1E624000u | (D16(dm) << 5) | V30); VWriteS(sd, V30); }	// d -> s
+		else { const unsigned src = VReadS(sm, 29); const unsigned d2 = D << 4 | Vd; if (d2 > 15) Bad("VFP d16-d31"); e.Put(0x1E22C000u | (src << 5) | d2); }
+		return;
+	case 8:								// VCVT int (a single register) -> float
+		{
+		const unsigned src = VReadS(sm, 29);
+		e.Put(0x1E260000u | (src << 5) | XS0);					// fmov w16, s
+		e.Put((b7 ? 0x1E220000u : 0x1E230000u) | T | (XS0 << 5) | out);	// scvtf / ucvtf
+		done();
+		return;
+		}
+	case 10: case 11: case 14: case 15:					// VCVT float <-> 32-bit fixed point, in place
+		{
+		if (!b7) Bad("VCVT to 16-bit fixed point");
+		const unsigned fbits = 32 - (((w & 0xF) << 1) | ((w >> 5) & 1));
+		const bool toFixed = opc2 & 4, uns = opc2 & 1;
+		if (toFixed)
+			{
+			e.Put((uns ? 0x1E190000u : 0x1E180000u) | T | ((64 - fbits) << 10) | (rd(27) << 5) | XS0);	// fcvtz[su] w16, src, #fbits
+			e.Put(0x1E270000u | (XS0 << 5) | V30);				// the integer back into the register
+			if (dbl) { e.Put(0x1E260000u | (V30 << 5) | XS0); e.Put(0x9E670000u | (XS0 << 5) | out); }	// (low 32 bits of d)
+			else VWriteS(sd, V30);
+			}
+		else
+			{
+			if (dbl) e.Put(0x9E660000u | (out << 5) | XS0); else e.Put(0x1E260000u | (VReadS(sd, 27) << 5) | XS0);
+			e.Put((uns ? 0x1E030000u : 0x1E020000u) | T | ((64 - fbits) << 10) | (XS0 << 5) | out);	// [su]cvtf (fixed)
+			done();
+			}
+		return;
+		}
+	case 12: case 13:							// VCVT float -> int (into a single register)
+		{
+		const unsigned src = dbl ? D16(dm) : VReadS(sm, 29);
+		const bool sgn = opc2 & 1;
+		const uint32_t op = b7 ? (sgn ? 0x1E380000u : 0x1E390000u) : (sgn ? 0x1E200000u : 0x1E210000u);	// fcvtz[su] / fcvtn[su]
+		e.Put(op | T | (src << 5) | XS0);
+		e.Put(0x1E270000u | (XS0 << 5) | V30);					// fmov s30, w16
+		VWriteS(sd, V30);
+		return;
+		}
+	default: Bad("VFP data processing (other)");
+		}
 	}
 
 XlateResult Translator::Run()

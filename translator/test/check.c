@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef REF
-unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_v7();
+unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_v7(), f_fp(), f_fsum(), f_dsum();
 typedef unsigned (*U3)(unsigned, unsigned, unsigned);
 #define CALL(f, a, b, c) (((U3)(void*)f)((unsigned)(a), (unsigned)(b), (unsigned)(c)))
 static char* low(unsigned n) { static char m[1 << 16]; (void)n; return m; }
@@ -81,5 +81,8 @@ int main()
 	for (unsigned i = 0; i < 7; i++) printf("clz %u = %u\n", i, CALL(f_clz, xs[i], 0, 0));
 	printf("ll = %u\n", CALL(f_ll, v, 16, 0));
 	for (unsigned i = 0; i < 7; i++) for (unsigned j = 0; j < 7; j++) printf("v7 %u %u = %u\n", i, j, CALL(f_v7, xs[i], xs[j], 0));
+	{ float* fp = (float*)(d + 64); double* dp = (double*)(d + 128); for (int i = 0; i < 16; i++) { fp[i] = i * 1.5f - 7.25f; dp[i] = i * i * 0.125 - 3.0; }
+	for (unsigned i = 0; i < 7; i++) for (unsigned j = 0; j < 7; j++) printf("fp %u %u = %u\n", i, j, CALL(f_fp, xs[i] % 100000, xs[j] % 77777, 0));
+	printf("fsum = %u dsum = %u\n", CALL(f_fsum, fp, 16, 0), CALL(f_dsum, dp, 16, 0)); }
 	return 0;
 	}

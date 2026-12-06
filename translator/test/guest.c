@@ -36,3 +36,13 @@ unsigned f_v7(unsigned a, unsigned b)
 	r += __builtin_bswap32(b) + ((int)(a << 3) >> 20);		/* rev, sbfx */
 	return r ^ 0xDEADBEEFu;
 	}
+/* VFP (softfp: integer arguments, VFP inside) */
+unsigned f_fp(unsigned a, unsigned b)
+	{
+	double x = (double)(int)a * 0.5 + (double)b / 3.0, y = x * x - (double)(int)b;
+	float f = (float)x * 1.25f - (float)(int)a / 7.0f, g = f > 0 ? f : -f;
+	if (y < x) y = -y;
+	return (unsigned)(int)(y / 1024.0) ^ (unsigned)(int)g ^ (unsigned)(x > 1000.0) ^ ((unsigned)(int)(g * 3.0f) << 8);
+	}
+unsigned f_fsum(const float* p, unsigned n) { float s = 0; for (unsigned i = 0; i < n; i++) s += p[i] * p[i]; return (unsigned)(int)(s * 16.0f); }
+unsigned f_dsum(const double* p, unsigned n) { double s = 0, m = 0; for (unsigned i = 0; i < n; i++) { s += p[i]; if (p[i] > m) m = p[i]; } return (unsigned)(int)(s * 8.0 + m); }
