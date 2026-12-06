@@ -733,6 +733,22 @@ void Translator::Vfp(uint32_t w)
 		else { e.Put(0x1E270000u | (rt << 5) | V30); VWriteS(sn, V30); }
 		return;
 		}
+	if ((w & 0x0FE00FD0u) == 0x0C400A10u)						// VMOV two core <-> two singles (Sm, Sm+1)
+		{
+		const unsigned rt = R((w >> 12) & 0xF), rt2 = R((w >> 16) & 0xF);
+		if (sm == 31) Bad("VMOV s31, s32");
+		if ((w >> 20) & 1)
+			{
+			e.Put(0x1E260000u | (VReadS(sm, V30) << 5) | rt);			// fmov wt, sm
+			e.Put(0x1E260000u | (VReadS(sm + 1, V31) << 5) | rt2);		// fmov wt2, sm+1
+			}
+		else
+			{
+			e.Put(0x1E270000u | (rt << 5) | V30); VWriteS(sm, V30);		// fmov s30, wt; sm = s30
+			e.Put(0x1E270000u | (rt2 << 5) | V30); VWriteS(sm + 1, V30);
+			}
+		return;
+		}
 	if ((w & 0x0FE00FD0u) == 0x0C400B10u)						// VMOV two core <-> double
 		{
 		const unsigned rt = R((w >> 12) & 0xF), rt2 = R((w >> 16) & 0xF);

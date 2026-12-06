@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef REF
-unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_tstpc(), f_shc(), f_v7(), f_fp(), f_fsum(), f_dsum(), f_atomic(), f_dsp();
+unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_tstpc(), f_shc(), f_v7(), f_fp(), f_fsum(), f_dsum(), f_atomic(), f_dsp(), f_vmov2();
 typedef unsigned (*U3)(unsigned, unsigned, unsigned);
 #define CALL(f, a, b, c) (((U3)(void*)f)((unsigned)(a), (unsigned)(b), (unsigned)(c)))
 static char* low(unsigned n) { static char m[1 << 16]; (void)n; return m; }
@@ -130,5 +130,6 @@ int main()
 	printf("fsum = %u dsum = %u\n", CALL(f_fsum, fp, 16, 0), CALL(f_dsum, dp, 16, 0)); }
 	{ unsigned* ap = (unsigned*)(s + 2048); for (unsigned i = 0; i < 7; i++) for (unsigned j = 0; j < 7; j++) { *ap = xs[i]; unsigned r = CALL(f_atomic, ap, xs[j], i * 77 + j); printf("atomic %u %u = %u %u\n", i, j, r, *ap); } }
 	for (unsigned i = 0; i < 7; i++) for (unsigned j = 0; j < 7; j++) printf("dsp %u %u = %u\n", i, j, CALL(f_dsp, xs[i], xs[j], xs[(i + 3 * j) % 7] ^ 0x8001u));
+	{ static const unsigned fx[7] = { 0x3F800000u, 0x40490FDBu, 0xC1200000u, 0x7F7FFFFFu, 0u, 0x3EAAAAABu, 0x42C80000u }; for (unsigned i = 0; i < 7; i++) for (unsigned j = 0; j < 7; j++) printf("vmov2 %u %u = %u\n", i, j, CALL(f_vmov2, fx[i], fx[j], fx[(i + j) % 7])); }
 	return 0;
 	}

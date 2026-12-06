@@ -112,3 +112,15 @@ unsigned f_dsp(unsigned a, unsigned b, unsigned c)
 	return (unsigned)(r ^ (t << 1) ^ (u << 2) ^ (v << 3) ^ (w << 4)) ^ (unsigned)acc ^ (unsigned)(acc >> 32);
 #endif
 	}
+/* VMOV between two core registers and two singles (an even and an odd pair) */
+unsigned f_vmov2(unsigned a, unsigned b, unsigned c)
+	{
+#if !defined(__thumb__)
+	unsigned r, t, u, v;
+	__asm__ volatile("vmov s2, s3, %4, %5\n\tvmov s5, s6, %6, %4\n\tvadd.f32 s2, s2, s6\n\tvmov %0, %1, s2, s3\n\tvmov %2, %3, s5, s6"
+		: "=&r"(r), "=&r"(t), "=&r"(u), "=&r"(v) : "r"(a), "r"(b), "r"(c) : "s2", "s3", "s5", "s6");
+	return r ^ (t << 1) ^ (u << 2) ^ (v << 3);
+#else
+	(void)c; return a ^ b;
+#endif
+	}
