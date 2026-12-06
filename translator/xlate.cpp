@@ -580,6 +580,36 @@ void Translator::One(uint32_t w)
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0F30u) e.Put(0x5AC00800u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0FB0u) e.Put(0x5AC00400u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV16
 	else if ((w & 0x0FFF0FF0u) == 0x06FF0F30u) e.Put(0x5AC00000u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// RBIT
+	else if ((w & 0x0F900090u) == 0x01000080u)				// the ARMv5TE halfword multiplies (Q is not modelled)
+		{
+		const unsigned op = (w >> 21) & 3, hi = R((w >> 16) & 0xF), lo = R((w >> 12) & 0xF), s = R((w >> 8) & 0xF), m = R(w & 0xF);
+		const bool x = w & 0x20, y = w & 0x40;
+		// w16 = Rm's half (x), w17 = Rs's half (y), sign-extended: sxth or asr #16
+		auto half = [&](unsigned dst, unsigned src, bool top) { e.Put((top ? 0x13107C00u : 0x13003C00u) | (src << 5) | dst); };
+		if (op == 1)							// SMLAWy / SMULWy: (Rm * Rs.y) >> 16 (+ Rn)
+			{
+			half(XS1, s, y);
+			e.Put(0x9B207C00u | (XS1 << 16) | (m << 5) | XS0);		// smull x16, wm, w17
+			e.Put(0x9350FC00u | (XS0 << 5) | XS0);				// asr x16, x16, #16
+			e.Put(0x0B000000u | ((x ? ZR : lo) << 16) | (XS0 << 5) | hi);	// add wd, w16, wn|wzr (x set = SMULW)
+			}
+		else
+			{
+			half(XS0, m, x);
+			half(XS1, s, y);
+			if (op == 2)						// SMLALxy: RdHi:RdLo += the 64-bit product
+				{
+				e.Put(0x9B207C00u | (XS1 << 16) | (XS0 << 5) | XS0);	// smull x16, w16, w17
+				e.Put(0x2A0003E0u | (lo << 16) | XS1);			// mov w17, wlo
+				e.Put(0xAA008000u | (hi << 16) | (XS1 << 5) | XS1);	// orr x17, x17, xhi, lsl #32
+				e.Put(0x8B000000u | (XS1 << 16) | (XS0 << 5) | XS0);	// add x16, x16, x17
+				e.Put(0x2A0003E0u | (XS0 << 16) | lo);			// mov wlo, w16
+				e.Put(0xD360FC00u | (XS0 << 5) | hi);			// lsr xhi, x16, #32
+				}
+			else								// SMLAxy (Rd = hi, Rn = lo) / SMULxy
+				e.Put(0x1B000000u | (XS1 << 16) | ((op == 0 ? lo : ZR) << 10) | (XS0 << 5) | hi);	// madd wd, w16, w17, wn|wzr
+			}
+		}
 	else if ((w & 0x0F8000F0u) == 0x01800090u && ((w >> 8) & 0xF) == 0xF)	// LDREX / STREX (B, H, D): the AArch64 exclusives
 		{
 		const unsigned op = (w >> 21) & 3, n = R((w >> 16) & 0xF), d = R((w >> 12) & 0xF), m = w & 0xF;

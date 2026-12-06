@@ -92,3 +92,23 @@ unsigned f_atomic(unsigned* p, unsigned a, unsigned b)
 	return *p ^ 2 ^ (e == old ? 1 : 0) ^ old;
 #endif
 	}
+/* the ARMv5TE halfword multiplies (smulbb / smultb / smlabt / smulwb / smlawt / smlalbb) */
+unsigned f_dsp(unsigned a, unsigned b, unsigned c)
+	{
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 5 && !defined(__thumb__)
+	int r, t, u, v, w;
+	long long acc = ((long long)c << 32) | b;
+	__asm__("smulbb %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+	__asm__("smultb %0, %1, %2" : "=r"(t) : "r"(a), "r"(c));
+	__asm__("smlabt %0, %1, %2, %3" : "=r"(u) : "r"(b), "r"(c), "r"(a));
+	__asm__("smulwb %0, %1, %2" : "=r"(v) : "r"(a), "r"(b));
+	__asm__("smlawt %0, %1, %2, %3" : "=r"(w) : "r"(c), "r"(a), "r"(b));
+	__asm__("smlaltb %Q0, %R0, %1, %2" : "+r"(acc) : "r"(a), "r"(c));
+	return (unsigned)(r ^ (t << 1) ^ (u << 2) ^ (v << 3) ^ (w << 4)) ^ (unsigned)acc ^ (unsigned)(acc >> 32);
+#else
+	int r = (short)a * (short)b, t = (short)(a >> 16) * (short)c, u = (short)b * (short)(c >> 16) + (int)a;
+	int v = (int)(((long long)(int)a * (short)b) >> 16), w = (int)(((long long)(int)c * (short)(a >> 16)) >> 16) + (int)b;
+	long long acc = (long long)(((unsigned long long)c << 32) | b) + (long long)((short)(a >> 16) * (short)c);
+	return (unsigned)(r ^ (t << 1) ^ (u << 2) ^ (v << 3) ^ (w << 4)) ^ (unsigned)acc ^ (unsigned)(acc >> 32);
+#endif
+	}
