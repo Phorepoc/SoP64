@@ -38,6 +38,12 @@ for f in "$SRC"/img/*.dll "$SRC"/device/euser.dll "$SRC"/device/efsrv.dll "$SRC"
     echo "sop64: $b left out: $(tail -n 1 "$OUT/err.txt")"; bad=$((bad + 1))
   fi
 done
+# pheshell32: the 32-bit pheshell, as built (an EXE needs no change): the 64-bit pheshell runs it for a 32-bit command,
+# handing on its tty (process parameter slot 3)
+if [ -f "$SRC/img/pheshell.exe" ]; then
+  cp "$SRC/img/pheshell.exe" "$OUT/pheshell32.exe"
+  printf -- '--data\n%s\n' "sop64\\pheshell32.exe=$OUT/pheshell32.exe" >> "$OUT/rom.args"
+fi
 rm -f "$OUT/err.txt"; [ -d "$OUT/arm" ] && rm -rf "$OUT/arm"
 echo "sop64: $n 32-bit DLLs, $bad left out -> $OUT/rom.args"
 [ "$n" -gt 0 ]
