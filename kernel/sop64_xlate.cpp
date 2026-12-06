@@ -42,9 +42,11 @@ const TInt KPageSize = 4096;			// the arm64 kernel's page (4 KB granule)
 struct TSection
 	{
 	TUint32 iGuest;			// the guest text's run address
-	TUint32 iWords;
-	TLinAddr iHost;			// its translation in the chunk
-	TLinAddr iTable;		// the dispatch table (iWords host byte offsets) in the chunk
+	TUint32 iUnits;			// its words (A32) or halfwords (Thumb)
+	TBool iThumb;			// a code segment can have both: its A32 and its Thumb translation
+	TLinAddr iHost;			// the translation in the chunk
+	TLinAddr iTable;		// the dispatch table (a host byte offset per unit) in the chunk
+	TUint32 Unit() const { return iThumb ? 2 : 4; }
 	};
 
 struct TProcessXlate
@@ -149,13 +151,13 @@ void Trap(void*, uint32_t aPc, const char* aWhy)
 	(void)aPc; (void)aWhy;	// counted in XlateOut; one line per section is printed instead
 	}
 
-// the section of aGuest: found, or translated now (its code segment's text)
-const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
+// the section of aGuest (aThumb: its Thumb translation): found, or translated now (its code segment's text)
+const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool aThumb)
 	{
 	for (TInt i = 0; i < aX.iSections; i++)
 		{
 		const TSection& s = aX.iSection[i];
-		if (aGuest - s.iGuest < 4 * s.iWords)
+		if (!s.iThumb == !aThumb && aGuest - s.iGuest < s.Unit() * s.iUnits)
 			return &s;
 		}
 	if (aX.iSections == KMaxSections)
@@ -170,9 +172,10 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
 		Kern::Printf("[sop64] no code segment at %08x", aGuest);
 		return NULL;
 		}
-	const TUint32 words = size / 4;
-	// the guest text (read in this process: the current one), then the translator's arena
-	const TInt arenaBytes = (TInt)words * 64 + 65536;
+	const TUint32 words = size / 4, units = aThumb ? 2 * words : words;
+	// the guest text (read in this process: the current one), then the translator's arena (Thumb: ~ 2x the A32 code
+	// per byte, an entry per halfword)
+	const TInt arenaBytes = (TInt)words * (aThumb ? 112 : 64) + 65536;
 	TUint8* buf = (TUint8*)Kern::Alloc(4 * words + arenaBytes);
 	if (!buf)
 		{
@@ -182,7 +185,9 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
 	kumemget(buf, (const TAny*)(KSop64AliasBase + base), 4 * words);
 	sop64::XlateOut out;
 	out.trap = &Trap;
-	const TInt r = sop64::TranslateA32Raw((const uint32_t*)buf, words, base, buf + 4 * words, arenaBytes, out);
+	const TInt r = aThumb
+		? sop64::TranslateT32Raw((const uint16_t*)buf, units, base, buf + 4 * words, arenaBytes, out)
+		: sop64::TranslateA32Raw((const uint32_t*)buf, units, base, buf + 4 * words, arenaBytes, out);
 	const TSection* res = NULL;
 	if (r == 0)
 		{
@@ -194,11 +199,13 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
 			Cache::IMB_Range(host, bytes);
 			TSection& s = aX.iSection[aX.iSections++];
 			s.iGuest = base;
-			s.iWords = words;
+			s.iUnits = units;
+			s.iThumb = aThumb;
 			s.iHost = host;
-			s.iTable = host + bytes - 4 * words;
+			s.iTable = host + bytes - 4 * units;
 			res = &s;
-			Kern::Printf("[sop64] translated %08x+%x -> %08x (%d host bytes, %d traps%s%s)", base, size, (TUint)host,
+			Kern::Printf("[sop64] translated %08x+%x %s -> %lx (%d host bytes, %d traps%s%s)", base, size,
+				aThumb ? "Thumb" : "A32", (unsigned long)host,
 				bytes, (TInt)out.untranslated, out.error ? ": first " : "", out.error ? out.error : "");
 			}
 		}
@@ -211,13 +218,16 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
 // the host address of guest aGuest's translation (0 = none)
 TLinAddr HostOf(TProcessXlate& aX, DProcess* aP, TUint32 aGuest)
 	{
-	if (aGuest & 3)
-		return 0;			// Thumb (bit 0) or misaligned: not translated
-	const TSection* s = Section(aX, aP, aGuest);
+	// bit 0 = Thumb (a halfword address); else an A32 word address
+	const TBool thumb = aGuest & 1;
+	const TUint32 g = aGuest & ~1u;
+	if (!thumb && (g & 3))
+		return 0;
+	const TSection* s = Section(aX, aP, g, thumb);
 	if (!s)
 		return 0;
 	TUint32 off = 0;
-	kumemget(&off, (const TAny*)(s->iTable + (aGuest - s->iGuest)), 4);
+	kumemget(&off, (const TAny*)(s->iTable + 4 * ((g - s->iGuest) / s->Unit())), 4);
 	return s->iHost + off;
 	}
 
@@ -320,19 +330,21 @@ extern "C" void Sop64XlateTrap(SA64UserFrame* aF, TUint64 aEsr)
 		if (pc < s.iHost || pc >= s.iTable)
 			continue;
 		// the word whose host offset is the largest one <= pc among those with this index (mod 64 K)
-		for (TUint32 w = idx; w < s.iWords; w += 0x10000)
+		for (TUint32 w = idx; w < s.iUnits; w += 0x10000)
 			{
 			TUint32 off = 0, next = 0;
 			kumemget(&off, (const TAny*)(s.iTable + 4 * w), 4);
-			if (w + 1 < s.iWords)
+			if (w + 1 < s.iUnits)
 				kumemget(&next, (const TAny*)(s.iTable + 4 * (w + 1)), 4);
 			else
 				next = (TUint32)(s.iTable - s.iHost);
 			if (pc >= s.iHost + off && pc < s.iHost + next)
 				{
 				TUint32 word = 0;
-				kumemget(&word, (const TAny*)(KSop64AliasBase + s.iGuest + 4 * w), 4);
-				Kern::Printf("[sop64] untranslated word %08x at guest %08x (section %08x +%x)", word, s.iGuest + 4 * w, s.iGuest, 4 * w);
+				const TUint32 g = s.iGuest + s.Unit() * w;
+				kumemget(&word, (const TAny*)(KSop64AliasBase + g), 4);
+				Kern::Printf("[sop64] untranslated %s %08x at guest %08x (section %08x +%x)", s.iThumb ? "Thumb" : "A32",
+					s.iThumb ? (word & 0xffff) << 16 | word >> 16 : word, g | (s.iThumb ? 1 : 0), s.iGuest, g - s.iGuest);
 				}
 			}
 		}
