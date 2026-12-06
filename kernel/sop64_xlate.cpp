@@ -175,19 +175,27 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 	const TUint32 words = size / 4, units = aThumb ? 2 * words : words;
 	// the guest text (read in this process: the current one), then the translator's arena (Thumb: ~ 2x the A32 code
 	// per byte, an entry per halfword)
-	const TInt arenaBytes = (TInt)words * (aThumb ? 112 : 64) + 65536;
-	TUint8* buf = (TUint8*)Kern::Alloc(4 * words + arenaBytes);
-	if (!buf)
-		{
-		Kern::Printf("[sop64] no memory to translate %08x+%x", base, size);
-		return NULL;
-		}
-	kumemget(buf, (const TAny*)(KSop64AliasBase + base), 4 * words);
+	// (-1 = the arena was too small: again with twice the arena, up to 4 times)
+	TInt arenaBytes = (TInt)words * (aThumb ? 128 : 64) + 65536;
+	TUint8* buf = NULL;
 	sop64::XlateOut out;
-	out.trap = &Trap;
-	const TInt r = aThumb
-		? sop64::TranslateT32Raw((const uint16_t*)buf, units, base, buf + 4 * words, arenaBytes, out)
-		: sop64::TranslateA32Raw((const uint32_t*)buf, units, base, buf + 4 * words, arenaBytes, out);
+	TInt r = -1;
+	for (TInt attempt = 0; attempt < 4 && r == -1; attempt++, arenaBytes *= 2)
+		{
+		Kern::Free(buf);
+		buf = (TUint8*)Kern::Alloc(4 * words + arenaBytes);
+		if (!buf)
+			{
+			Kern::Printf("[sop64] no memory to translate %08x+%x (%d bytes)", base, size, 4 * words + arenaBytes);
+			return NULL;
+			}
+		kumemget(buf, (const TAny*)(KSop64AliasBase + base), 4 * words);
+		out = sop64::XlateOut();
+		out.trap = &Trap;
+		r = aThumb
+			? sop64::TranslateT32Raw((const uint16_t*)buf, units, base, buf + 4 * words, arenaBytes, out)
+			: sop64::TranslateA32Raw((const uint32_t*)buf, units, base, buf + 4 * words, arenaBytes, out);
+		}
 	const TSection* res = NULL;
 	if (r == 0)
 		{
