@@ -5,10 +5,10 @@ edition of Phorepoc OS.
 
 Two execution paths:
 
-- **Native AArch32**: on SoCs whose cores still run AArch32 at EL0 (for example the Allwinner A64 in the PinePhone), the
+- **Native AArch32**: on SoCs whose cores still run AArch32 at EL0 (for example Cortex-A53 and Cortex-A72 cores), the
   app's own code runs directly on the CPU. The 64-bit kernel converts only at the boundary: executive calls, descriptors,
   IPC payloads and HAL structures that hold pointers.
-- **Translation**: on SoCs without AArch32 (current Snapdragon and other ARMv9 parts), AArch32 code is translated to AArch64 (ARMv8-A and later).
+- **Translation**: on SoCs without AArch32 (recent ARMv8.2+ and ARMv9 cores, such as Cortex-A510, A710 and X2), AArch32 code is translated to AArch64 (ARMv8-A and later).
   This is the main path for most phones; native AArch32 is the fast path where it exists.
 
 On devices that support both, Developer options select **Auto**, **Native** or **Translate** per device, for
@@ -16,8 +16,8 @@ benchmarking the two paths against each other and for diagnosing an SoC that beh
 
 ## Status
 
-- Native AArch32 path: real 32-bit apps run on the PinePhone arm64 image (Calculator; SkyForce Reloaded installs from
-  its signed SIS and plays). The kernel side lives in Phorepoc `adaptation-arm64` and `kernel-lp64`; the loader and
+- Native AArch32 path: real 32-bit apps run on a Cortex-A53 phone with the arm64 image (Calculator; SkyForce Reloaded
+  installs from its signed SIS and plays). The kernel side lives in Phorepoc `adaptation-arm64` and `kernel-lp64`; the loader and
   descriptor handling in `core`.
 - Translation: not started.
 

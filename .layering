@@ -1,0 +1,15 @@
+# What this architecture-level repository must not name (pdk tools/ci/layering.sh, docs/layering.md): the SoCs and boards
+# above it, other devices
+pine ?phone
+pine64
+\ba64\b
+allwinner
+sun50i
+\bmali\b
+virtualbox
+\bvbox
+adaptation-[b-z0-9]
+adaptation-a[a-qs-z0-9]
+belle
+open4all
+\b701\b
