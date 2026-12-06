@@ -1,7 +1,7 @@
 // Copyright The Phorepoc Authors
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 
-// xlate.h -- SoP64's AArch32 -> AArch64 translator, rung 1: one A32 function at a time.
+// xlate.h -- SoP64's AArch32 -> AArch64 translator, rung 2: one A32 code section at a time.
 //
 // The guest's registers live in the host's: r0-r14 in w0-w14 (writes to a w register clear the upper half, so every
 // guest value is also a valid zero-extended 64-bit address -- a 32-bit process's memory is the low 4 GB, guest address
@@ -24,12 +24,16 @@ namespace sop64 {
 
 struct XlateResult
 	{
-	std::vector<uint32_t> code;		// AArch64 instructions
-	std::string error;			// empty = translated
-	uint32_t errorAt = 0;			// the guest address of the instruction that stopped it
+	std::vector<uint32_t> code;		// AArch64 instructions (position independent), then the dispatch table
+	std::vector<uint32_t> entry;		// guest word i -> its host code's byte offset in code
+	size_t untranslated = 0;		// words that became traps (brk #i): literal pools, later rungs' instructions
+	std::string error;			// the first of them: why
+	uint32_t errorAt = 0;			// ... and its guest address
 	};
 
-// Translates the A32 function at guest address aBase (aWords instructions). Branches must stay inside the function.
+// Translates the A32 code section at guest address aBase (aCount words). Entry: br to code + entry[i] with x30 = the
+// host return address; the guest returns (or leaves the section) by "ret" with w16 = the guest address it went to.
+// The section's words must be mapped at aBase too (literal pools, pc-relative data are read there).
 XlateResult TranslateA32(const uint32_t* aWords, size_t aCount, uint32_t aBase);
 
 } // namespace sop64

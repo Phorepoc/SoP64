@@ -9,3 +9,13 @@ unsigned f_strlen(const char* s) { const char* p = s; while (*p) p++; return p -
 void f_copy(unsigned* d, const unsigned* s, unsigned n) { while (n--) *d++ = *s++; }
 unsigned f_bits(unsigned v) { unsigned c = 0; while (v) { c += v & 1; v >>= 1; } return c; }
 int f_hsum(const short* a, unsigned n) { int s = 0; for (unsigned i = 0; i < n; i++) s += a[i]; return s; }
+/* rung 2: calls (bl, bx lr / pop {pc}), recursion, a jump table (ldrls pc, [pc, rN, lsl #2]), literal pools */
+static __attribute__((noinline)) unsigned sq(unsigned x) { return x * x; }
+unsigned f_sumsq(unsigned a, unsigned b, unsigned c) { return sq(a) + sq(b) + sq(c); }
+unsigned f_fib(unsigned n) { return n < 2 ? n : f_fib(n - 1) + f_fib(n - 2); }
+unsigned f_sw(unsigned k, unsigned x)
+	{
+	switch (k) { case 0: return x + 0x12345678u; case 1: return x ^ 0xCAFEBABEu; case 2: return x * 3; case 3: return x >> 2;
+	case 4: return ~x; case 5: return x - 0x0BADF00Du; case 6: return x | 0x80000001u; default: return 0xDEADBEEFu; }
+	}
+unsigned f_div(unsigned a, unsigned b) { unsigned q = 0; while (a >= b && b) { a -= b; q++; } return q; }

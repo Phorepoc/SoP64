@@ -4,47 +4,58 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef REF
-unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum();
+unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div();
 typedef unsigned (*U3)(unsigned, unsigned, unsigned);
 #define CALL(f, a, b, c) (((U3)(void*)f)((unsigned)(a), (unsigned)(b), (unsigned)(c)))
 static char* low(unsigned n) { static char m[1 << 16]; (void)n; return m; }
 #else
 #include <sys/mman.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <stdlib.h>
+static void OnTrap(int, siginfo_t*, void* uc)
+	{
+	const unsigned long pc = ((ucontext_t*)uc)->uc_mcontext.pc;
+	fprintf(stderr, "trap at host %#lx: guest word %u\n", pc, (*(unsigned*)pc >> 5) & 0xFFFF);
+	exit(2);
+	}
 #include <vector>
 #include "xlate.h"
 #include "guest_fns.h"
 static char* arena;
 static char* low(unsigned n) { (void)n; return arena + 0x10000; }
-// enter: guest r0-r2 = w0-w2, sp = a low stack, lr = the way back; the guest returns with bx lr
-typedef unsigned (*Entry)(unsigned, unsigned, unsigned);
-static Entry Xl(const unsigned* w, size_t n)
+static unsigned* xcode;
+static sop64::XlateResult xr;
+// enter guest word aOff: r0-r2 = w0-w2, sp = a low stack, lr = an address outside the section (= back to the host)
+static unsigned Enter(unsigned aOff, unsigned a, unsigned b, unsigned c)
 	{
-	static unsigned at = 0x100;
-	sop64::XlateResult r = sop64::TranslateA32(w, n, 0x8000);
-	if (!r.error.empty()) { printf("xlate error at %#x: %s\n", r.errorAt, r.error.c_str()); return 0; }
-	unsigned* c = (unsigned*)(arena + at * 4); unsigned* e = c;
-	*c++ = 0xF81F0FFEu;			// str x30, [sp, #-16]!
-	*c++ = 0x52800000u | (0xF000u << 5) | 13;	// movz w13, #0xF000 (the guest stack, in the arena)
-	*c++ = 0x72A00000u | (((unsigned)(unsigned long)arena >> 16) << 5) | 13;	// movk w13, #arena>>16, lsl 16
-	*c++ = 0x10000000u | ((3u >> 2) << 5 | 14) + 0;	/* placeholder, patched below */
-	unsigned* adr = c - 1;
-	*c++ = 0x14000000u | 3;			// b code (3 ahead)
-	unsigned* back = c;
-	*c++ = 0xF84107FEu;			// ldr x30, [sp], #16
-	*c++ = 0xD65F03C0u;			// ret
-	unsigned* code = c;
-	*adr = 0x10000000u | (((unsigned)(back - adr)) << 5) | 14;	// adr x14, back
-	memcpy(code, r.code.data(), r.code.size() * 4);
-	at += 8 + r.code.size();
-	__builtin___clear_cache((char*)e, (char*)(code + r.code.size()));
-	return (Entry)e;
+	unsigned* t = (unsigned*)(arena + 0x80000);
+	const unsigned long target = (unsigned long)xcode + xr.entry[aOff / 4];
+	const unsigned sp = (unsigned)(unsigned long)arena + 0xF000;
+	unsigned* p = t;
+	*p++ = 0xF81F0FFEu;					// str x30, [sp, #-16]!
+	*p++ = 0x52800000u | ((sp & 0xFFFF) << 5) | 13; *p++ = 0x72A00000u | ((sp >> 16) << 5) | 13;
+	*p++ = 0x12800000u | (3u << 5) | 14;			// movn w14, #3 (0xFFFFFFFC)
+	*p++ = 0x52800000u | ((target & 0xFFFF) << 5) | 16; *p++ = 0x72A00000u | (((target >> 16) & 0xFFFF) << 5) | 16;
+	*p++ = 0xD63F0200u;					// blr x16
+	*p++ = 0xF84107FEu;					// ldr x30, [sp], #16
+	*p++ = 0xD65F03C0u;					// ret
+	__builtin___clear_cache((char*)t, (char*)p);
+	return ((unsigned (*)(unsigned, unsigned, unsigned))(void*)t)(a, b, c);
 	}
-#define CALL(f, a, b, c) (Xl(A32_##f, sizeof A32_##f / 4) ? Xl(A32_##f, sizeof A32_##f / 4)((unsigned)(unsigned long)(a), (unsigned)(unsigned long)(b), (unsigned)(unsigned long)(c)) : 0xDEAD)
+#define CALL(f, a, b, c) Enter(OFF_##f, (unsigned)(unsigned long)(a), (unsigned)(unsigned long)(b), (unsigned)(unsigned long)(c))
 #endif
 int main()
 	{
 #ifndef REF
+	struct sigaction sa = {}; sa.sa_sigaction = OnTrap; sa.sa_flags = SA_SIGINFO; sigaction(SIGTRAP, &sa, 0);
 	arena = (char*)mmap((void*)0x10000000, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	char* g = (char*)mmap((void*)(unsigned long)TEXT_BASE, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	memcpy(g, TEXT, sizeof TEXT);				// the guest section at its own address (literal pools)
+	xr = sop64::TranslateA32(TEXT, sizeof TEXT / 4, TEXT_BASE);
+	fprintf(stderr, "translated %zu words -> %zu, %zu traps (first: %s at %#x)\n", sizeof TEXT / 4, xr.code.size(), xr.untranslated, xr.error.c_str(), xr.errorAt);
+	xcode = (unsigned*)(arena + 0x40000); memcpy(xcode, xr.code.data(), xr.code.size() * 4);
+	__builtin___clear_cache((char*)xcode, (char*)(xcode + xr.code.size()));
 #endif
 	unsigned* v = (unsigned*)low(0); for (unsigned i = 0; i < 64; i++) v[i] = i * 2654435761u;
 	char* s = (char*)(v + 64); strcpy(s, "SoP64 translates A32");
@@ -61,5 +72,9 @@ int main()
 	printf("strlen = %u\n", CALL(f_strlen, s, 0, 0));
 	CALL(f_copy, d, v, 20); printf("copy = %u %u\n", d[0], d[19]);
 	printf("hsum = %u\n", CALL(f_hsum, h, 16, 0));
+	for (unsigned i = 0; i < 7; i++) printf("sumsq %u = %u\n", i, CALL(f_sumsq, xs[i], i, 300));
+	for (unsigned i = 0; i < 20; i++) printf("fib %u = %u\n", i, CALL(f_fib, i, 0, 0));
+	for (unsigned k = 0; k < 9; k++) for (unsigned i = 0; i < 7; i++) printf("sw %u %u = %u\n", k, i, CALL(f_sw, k, xs[i], 0));
+	for (unsigned i = 0; i < 7; i++) printf("div %u = %u\n", i, CALL(f_div, 1000000 + i * 77777, i + 3, 0));
 	return 0;
 	}

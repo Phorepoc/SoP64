@@ -68,11 +68,19 @@ private:
 	unsigned R(unsigned r) { if (r == 15) Bad("pc as an operand here"); return r; }
 	void One(uint32_t w);
 	void DataProc(uint32_t w);
+	void DataProcTo(uint32_t w, unsigned op, bool s, unsigned d, unsigned rn, unsigned m);
 	unsigned Op2(uint32_t w, bool flagsLogical, bool& carryDone);
 	void LoadStore(uint32_t w);
 	void LoadStoreExtra(uint32_t w);
 	void BlockTransfer(uint32_t w);
 	void FixLogicalFlags(unsigned res);
+	// the section's fixed stubs (see Run): the dispatcher (w16 = a guest address) and the exit to the host (ret, w16 =
+	// the guest address the guest went to)
+	size_t iDispatch = 0, iExit = 0, iTableAdr = 0;
+	void BranchTo(size_t aHostIdx) { e.Put(0x14000000u | ((uint32_t)((int32_t)aHostIdx - (int32_t)e.Here()) & 0x3FFFFFF)); }
+	void ToDispatch() { BranchTo(iDispatch); }			// w16 = the guest target
+	void IndirectTo(unsigned r) { e.Logical(1, false, XS0, ZR, r, 0, 0); ToDispatch(); }
+	void Stubs();
 	};
 
 // The flags of an A32 logical S instruction: N, Z from the result, C from the shifter (already in x17 when it
@@ -134,6 +142,24 @@ unsigned Translator::Op2(uint32_t w, bool flagsLogical, bool& carryDone)
 	return XS0;
 	}
 
+void Translator::DataProcTo(uint32_t w, unsigned op, bool s, unsigned d, unsigned rn, unsigned m)
+	{
+	(void)w; (void)s;
+	switch (op)
+		{
+	case 0: e.Logical(0, false, d, rn, m, 0, 0); break;
+	case 1: e.Logical(2, false, d, rn, m, 0, 0); break;
+	case 2: e.AddSubReg(true, false, d, rn, m, 0, 0); break;
+	case 3: e.AddSubReg(true, false, d, m, rn, 0, 0); break;
+	case 4: e.AddSubReg(false, false, d, rn, m, 0, 0); break;
+	case 12: e.Logical(1, false, d, rn, m, 0, 0); break;
+	case 13: e.Logical(1, false, d, ZR, m, 0, 0); break;
+	case 14: e.Logical(0, true, d, rn, m, 0, 0); break;
+	case 15: e.Logical(1, true, d, ZR, m, 0, 0); break;
+	default: Bad("carry-using data processing into pc");
+		}
+	}
+
 void Translator::DataProc(uint32_t w)
 	{
 	const unsigned op = (w >> 21) & 0xF, d = (w >> 12) & 0xF, n = (w >> 16) & 0xF;
@@ -144,8 +170,8 @@ void Translator::DataProc(uint32_t w)
 	if (d == 15 && !test)
 		{
 		// mov pc, rm = an indirect branch (a return)
-		if (op == 13 && !s && !(w & (1u << 25)) && ((w >> 4) & 0xFF) == 0 && (w & 0xF) != 15) { e.Br(w & 0xF); return; }
-		Bad("data processing into pc");
+		if (op == 13 && !s && !(w & (1u << 25)) && ((w >> 4) & 0xFF) == 0 && (w & 0xF) != 15) { IndirectTo(w & 0xF); return; }
+		if (s) Bad("data processing into pc with S (an exception return)");
 		}
 	const bool fl = s && logical;
 	if (fl) e.MrsNzcv(XS1);
@@ -171,6 +197,9 @@ void Translator::DataProc(uint32_t w)
 		if ((-v) < 4096 && v) { e.AddSubImm(!sub, s, dd, rn, -v); if (s) Bad("negated immediate with flags"); return; }
 		}
 	const unsigned m = Op2(w, fl, carry);
+	const unsigned d0 = d;
+	if (d == 15 && !test) { DataProcTo(w, op, s, XS0, rn, m); ToDispatch(); return; }	// add pc, pc, rN, lsl #2 ...
+	(void)d0;
 	switch (op)
 		{
 	case 0: e.Logical(0, false, d, rn, m, 0, 0); break;			// AND
@@ -201,14 +230,15 @@ void Translator::LoadStore(uint32_t w)
 	if (reg && (w & (1u << 4))) Bad("media instruction");
 	if (!p && wb) Bad("LDRT/STRT");
 	const bool writeback = !p || wb;
-	if (n == 15)
+	if (n == 15 && !reg)
 		{
-		if (writeback || reg) Bad("pc-relative with writeback or register offset");
+		if (writeback) Bad("pc-relative with writeback");
 		const uint32_t off = w & 0xFFF;
 		e.Const(XS1, iPc + 8 + (u ? off : -off));
 		}
 	else
 		{
+		if (n == 15 && writeback) Bad("pc-relative with writeback");
 		unsigned offReg = ZR; uint32_t imm = 0;
 		if (reg)
 			{
@@ -220,17 +250,19 @@ void Translator::LoadStore(uint32_t w)
 			else { e.Logical(1, false, XS0, ZR, m, type, amt); offReg = XS0; }
 			}
 		else imm = w & 0xFFF;
-		if (reg) e.AddSubReg(!u, false, XS1, n, offReg, 0, 0);
-		else e.AddSubImm(!u, false, XS1, n, imm);			// w17 = Rn +/- offset
+		unsigned base = n;
+		if (n == 15) { e.Const(XS1, iPc + 8); base = XS1; }		// ldr pc, [pc, rm, lsl #2] (a jump table)
+		if (reg) e.AddSubReg(!u, false, XS1, base, offReg, 0, 0);
+		else e.AddSubImm(!u, false, XS1, base, imm);			// w17 = Rn +/- offset
 		if (!p) { e.Logical(1, false, XS0, ZR, n, 0, 0); }		// post-indexed: the access is at Rn (w16)
 		}
 	const unsigned at = (n != 15 && !p) ? XS0 : XS1;
 	if (t == 15)
 		{
 		if (!l || b) Bad("store of pc / byte load of pc");
-		e.Mem(AA64_LDR, XS0 == at ? XS0 : XS0, at);			// w16 = [addr]
+		e.Mem(AA64_LDR, XS0, at);					// w16 = [addr]
 		if (writeback) e.Logical(1, false, n, ZR, XS1, 0, 0);
-		e.Br(XS0);
+		ToDispatch();
 		return;
 		}
 	e.Mem(l ? (b ? AA64_LDRB : AA64_LDR) : (b ? AA64_STRB : AA64_STR), t, at);
@@ -290,7 +322,7 @@ void Translator::BlockTransfer(uint32_t w)
 		if (u) e.AddSubImm(false, false, n, n, 4 * cnt);
 		else e.AddSubImm(true, false, n, n, 4 * cnt);
 		}
-	if (l && (list & 0x8000)) e.Br(XS0);
+	if (l && (list & 0x8000)) ToDispatch();
 	}
 
 void Translator::One(uint32_t w)
@@ -300,15 +332,33 @@ void Translator::One(uint32_t w)
 	// B / BL
 	if (((w >> 25) & 7) == 5)
 		{
-		if ((w >> 24) & 1) Bad("BL (calls are rung 2)");
 		const int32_t off = (int32_t)(w << 8) >> 6;
-		iFix.push_back({e.Here(), iPc + 8 + (uint32_t)off, cond != 14});
-		e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
+		const uint32_t target = iPc + 8 + (uint32_t)off;
+		const bool link = (w >> 24) & 1, inside = target >= iBase && target < iBase + 4 * iN;
+		if (!link && inside)
+			{
+			iFix.push_back({e.Here(), target, cond != 14});
+			e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
+			return;
+			}
+		// BL (lr = the guest return address), or a branch out of the section (to the host, w16 = the target)
+		size_t skip = 0;
+		if (cond != 14) { skip = e.Here(); e.Put(0x54000000u | (cond ^ 1)); }
+		if (link) e.Const(14, iPc + 4);
+		if (inside) { iFix.push_back({e.Here(), target, false}); e.Put(0x14000000u); }
+		else { e.Const(XS0, target); BranchTo(iExit); }
+		if (cond != 14) e.c[skip] |= ((uint32_t)(e.Here() - skip) & 0x7FFFF) << 5;
 		return;
 		}
 	size_t skip = 0;
 	if (cond != 14) { skip = e.Here(); e.Put(0x54000000u | (cond ^ 1)); }	// b.<not cond> past it
-	if ((w & 0x0FFFFFF0u) == 0x012FFF10u) e.Br(w & 0xF);			// BX Rm
+	if ((w & 0x0FFFFFF0u) == 0x012FFF10u) IndirectTo(w & 0xF);		// BX Rm
+	else if ((w & 0x0FFFFFF0u) == 0x012FFF30u)				// BLX Rm
+		{
+		e.Logical(1, false, XS0, ZR, R(w & 0xF), 0, 0);
+		e.Const(14, iPc + 4);
+		ToDispatch();
+		}
 	else if ((w & 0x0FC000F0u) == 0x00000090u)				// MUL / MLA
 		{
 		const unsigned d = R((w >> 16) & 0xF), a = R((w >> 12) & 0xF), sreg = R((w >> 8) & 0xF), m = R(w & 0xF);
@@ -329,31 +379,65 @@ void Translator::One(uint32_t w)
 		}
 	}
 
+// The section's stubs, at its start. Dispatch: w16 = a guest address; inside the section and word-aligned -> the
+// host code of that word (the table after the code holds each word's host offset); else the exit. Neither touches
+// the guest's NZCV (no compares: the range check is the sign of a 64-bit subtraction). Exit: back to the host
+// (x30 = the host's return address, which guest code never touches), w16 = the guest address.
+void Translator::Stubs()
+	{
+	iDispatch = e.Here();
+	e.Const(XS1, iBase);
+	e.AddSubReg(true, false, XS0, XS0, XS1, 0, 0);				// w16 -= base
+	e.Const(XS1, 4 * (uint32_t)iN);
+	e.Put(0xCB000000u | (XS1 << 16) | (XS0 << 5) | XS1);			// sub x17, x16, x17 (< 0 = inside)
+	const size_t t1 = e.Here(); e.Put(0x36000000u | (1u << 31) | (31u << 19) | XS1);		// tbz x17, #63, out
+	const size_t t2 = e.Here(); e.Put(0x37000000u | (0u << 19) | XS0);			// tbnz w16, #0, out
+	const size_t t3 = e.Here(); e.Put(0x37000000u | (1u << 19) | XS0);			// tbnz w16, #1, out
+	iTableAdr = e.Here(); e.Put(0x10000000u | XS1);				// adr x17, table (patched)
+	e.Put(0xB8604800u | (XS0 << 16) | (XS1 << 5) | XS0);			// ldr w16, [x17, w16, uxtw]
+	e.Put(0x10000000u | (((uint32_t)(-(int32_t)e.Here() * 4) >> 2 & 0x7FFFF) << 5) | (((uint32_t)(-(int32_t)e.Here() * 4)) & 3) << 29 | XS1);	// adr x17, start
+	e.Put(0x8B000000u | (XS0 << 16) | (XS1 << 5) | XS0);			// add x16, x17, x16
+	e.Br(XS0);
+	const size_t out = e.Here();
+	for (size_t t : {t1, t2, t3}) e.c[t] |= ((uint32_t)(out - t) & 0x3FFF) << 5;
+	e.Const(XS1, iBase);
+	e.AddSubReg(false, false, XS0, XS0, XS1, 0, 0);				// w16 += base
+	iExit = e.Here();
+	e.Put(0xD65F03C0u);							// ret
+	}
+
 XlateResult Translator::Run()
 	{
 	XlateResult res;
-	try
+	Stubs();
+	const size_t start = e.Here();
+	for (size_t i = 0; i < iN; i++)
 		{
-		for (size_t i = 0; i < iN; i++)
+		iPc = iBase + 4 * (uint32_t)i;
+		iHostAt.push_back(e.Here());
+		const size_t mark = e.Here(), fixes = iFix.size();
+		try { One(iW[i]); }
+		catch (const Fail& f)
 			{
-			iPc = iBase + 4 * (uint32_t)i;
-			iHostAt.push_back(e.Here());
-			One(iW[i]);
+			// not translatable (a literal pool word, or an instruction of a later rung): a trap, should it run
+			e.c.resize(mark); iFix.resize(fixes);
+			e.Put(0xD4200000u | ((i & 0xFFFF) << 5));			// brk #<word index>
+			if (res.error.empty()) { res.error = f.why; res.errorAt = iPc; }
+			res.untranslated++;
 			}
-		for (const Fix& f : iFix)
-			{
-			if (f.target < iBase || f.target >= iBase + 4 * iN || (f.target & 3))
-				{ iPc = 0; res.errorAt = f.target; throw Fail{"branch out of the function (rung 2)"}; }
-			const int32_t rel = (int32_t)iHostAt[(f.target - iBase) / 4] - (int32_t)f.at;
-			e.c[f.at] |= f.cond ? (((uint32_t)rel & 0x7FFFF) << 5) : ((uint32_t)rel & 0x3FFFFFF);
-			}
-		res.code = e.c;
 		}
-	catch (const Fail& f)
+	(void)start;
+	for (const Fix& f : iFix)
 		{
-		res.error = f.why;
-		if (iPc) res.errorAt = iPc;
+		const int32_t rel = (int32_t)iHostAt[(f.target - iBase) / 4] - (int32_t)f.at;
+		e.c[f.at] |= f.cond ? (((uint32_t)rel & 0x7FFFF) << 5) : ((uint32_t)rel & 0x3FFFFFF);
 		}
+	// the dispatch table: each guest word's host byte offset
+	const uint32_t tableBytes = (uint32_t)(e.Here() - iTableAdr) * 4;
+	e.c[iTableAdr] |= ((tableBytes >> 2) & 0x7FFFF) << 5;
+	for (size_t i = 0; i < iN; i++) e.Put((uint32_t)iHostAt[i] * 4);
+	res.code = e.c;
+	for (size_t i = 0; i < iN; i++) res.entry.push_back((uint32_t)iHostAt[i] * 4);
 	return res;
 	}
 

@@ -2,8 +2,8 @@
 
 The AArch32-to-AArch64 translator for cores without AArch32 (see `docs/design.md`).
 
-Rung 1 (`xlate.cpp`): one A32 function at a time -- data processing, multiply, loads/stores (word, byte, halfword),
-LDM/STM, branches inside the function and returns. Anything else stops the translation with a reason.
+Rung 2 (`xlate.cpp`): a whole A32 code section -- data processing, multiply, loads/stores (word, byte, halfword),
+LDM/STM, B/BL/BX/BLX, loads of pc and data processing into pc (jump tables) through a dispatcher (guest address -> host code, flags untouched). Words it cannot translate (literal pools, later rungs) become traps.
 
 Test: `test/run.sh` (in the `test/Dockerfile` image) compiles `test/guest.c` to A32, runs it under `qemu-arm`, runs the
 translated code under `qemu-aarch64`, and compares the results.
