@@ -111,6 +111,16 @@ private:
 	size_t iDispatch = 0, iExit = 0, iTableAdr = 0;
 	void BranchTo(size_t aHostIdx) { e.Put(0x14000000u | ((uint32_t)((int32_t)aHostIdx - (int32_t)e.Here()) & 0x3FFFFFF)); }
 	void ToDispatch() { BranchTo(iDispatch); }			// w16 = the guest target
+	// a conditional branch to guest aTarget in this section (op = b.cond, or cbz / cbnz wN, imm19 = 0): b.cond and cbz
+	// reach +-1 MB; in a section whose code may be bigger (iFar), the inverse over a b (+-128 MB) instead
+	bool iFar = false;
+	void CondFix(uint32_t aOp, uint32_t aInvOp, uint32_t aTarget)
+		{
+		if (!iFar) { iFix.push_back({(uint32_t)e.Here(), aTarget, true}); e.Put(aOp); return; }
+		e.Put(aInvOp | (2u << 5));						// the inverse, past the b
+		iFix.push_back({(uint32_t)e.Here(), aTarget, false});
+		e.Put(0x14000000u);
+		}
 	void IndirectTo(unsigned r) { e.Logical(1, false, XS0, ZR, r, 0, 0); ToDispatch(); }
 	void Stubs();
 	// VFP (VFPv2/v3-D16): guest d0-d15 in host v0-v15 (the low 64 bits); single s2n = lane 0, s2n+1 = lane 1 of v n.
@@ -467,8 +477,8 @@ void Translator::One(uint32_t w)
 		const bool link = (w >> 24) & 1, inside = !iThumb && Inside(target);
 		if (!link && inside)
 			{
-			iFix.push_back({(uint32_t)e.Here(), target, cond != 14});
-			e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
+			if (cond != 14) CondFix(0x54000000u | cond, 0x54000000u | (cond ^ 1), target);
+			else { iFix.push_back({(uint32_t)e.Here(), target, false}); e.Put(0x14000000u); }
 			return;
 			}
 		// BL (lr = the guest return address), or a branch out of the section (to the host, w16 = the target)
@@ -607,9 +617,12 @@ void Translator::Stubs()
 		e.AddSubReg(false, false, XS0, XS0, XS0, 0, 0);				// w16 += w16: halfword index * 4
 	else
 		{ t3 = e.Here(); e.Put(0x37000000u | (1u << 19) | XS0); }			// tbnz w16, #1, out
-	iTableAdr = e.Here(); e.Put(0x10000000u | XS1);				// adr x17, table (patched)
-	e.Put(0xB8604800u | (XS0 << 16) | (XS1 << 5) | XS0);			// ldr w16, [x17, w16, uxtw]
+	// the table's offset from the section start (patched; x15 = guest r15 is never live): adr reaches only 1 MB
+	iTableAdr = e.Here(); e.Put(0x52800000u | XS2); e.Put(0x72A00000u | XS2);	// movz / movk w15, #table offset
 	e.Put(0x10000000u | (((uint32_t)(-(int32_t)e.Here() * 4) >> 2 & 0x7FFFF) << 5) | (((uint32_t)(-(int32_t)e.Here() * 4)) & 3) << 29 | XS1);	// adr x17, start
+	e.Put(0x8B000000u | (XS2 << 16) | (XS1 << 5) | XS1);			// add x17, x17, x15
+	e.Put(0xB8604800u | (XS0 << 16) | (XS1 << 5) | XS0);			// ldr w16, [x17, w16, uxtw]
+	e.Put(0xCB000000u | (XS2 << 16) | (XS1 << 5) | XS1);			// sub x17, x17, x15 (= start)
 	e.Put(0x8B000000u | (XS0 << 16) | (XS1 << 5) | XS0);			// add x16, x17, x16
 	e.Br(XS0);
 	const size_t out = e.Here();
@@ -835,8 +848,8 @@ void Translator::ThumbBranch(uint32_t target, unsigned cond, bool link, bool toA
 	const bool inside = !toArm && Inside(target);
 	if (!link && inside)
 		{
-		iFix.push_back({(uint32_t)e.Here(), target, cond != 14});
-		e.Put(cond != 14 ? (0x54000000u | cond) : 0x14000000u);
+		if (cond != 14) CondFix(0x54000000u | cond, 0x54000000u | (cond ^ 1), target);
+		else { iFix.push_back({(uint32_t)e.Here(), target, false}); e.Put(0x14000000u); }
 		return;
 		}
 	size_t skip = 0;
@@ -987,7 +1000,7 @@ unsigned Translator::ThumbOne(uint32_t h, uint32_t h2)
 			{
 			const uint32_t target = iPc + 4 + ((((h >> 9) & 1) << 6) | (((h >> 3) & 0x1F) << 1));
 			const uint32_t op = (h & 0x800) ? 0x35000000u : 0x34000000u;
-			if (Inside(target)) { iFix.push_back({(uint32_t)e.Here(), target, true}); e.Put(op | d); }
+			if (Inside(target)) CondFix(op | d, (op ^ 0x01000000u) | d, target);
 			else
 				{
 				const size_t skip = e.Here(); e.Put((op ^ 0x01000000u) | d);	// the opposite: past the exit
@@ -1041,6 +1054,10 @@ int Translator::Run(Arena& aArena, XlateOut& aOut)
 	iFix.Init(aArena, iThumb ? 2 * iN : iN);	// Thumb: a BL and its step-over
 	e.c.Init(aArena, aArena.left / sizeof(uint32_t) - 4);
 	aOut.untranslated = 0; aOut.error = 0; aOut.errorAt = 0;
+	iFar = iN > (iThumb ? 24 * 1024 : 40 * 1024);
+#ifdef SOP64_TEST_FAR
+	iFar = true;		// (the test: the large-section branch form on a small guest)
+#endif
 	Stubs();
 	for (size_t i = 0; i < iN; i++)
 		{
@@ -1073,11 +1090,13 @@ int Translator::Run(Arena& aArena, XlateOut& aOut)
 		{
 		if (!Inside(f.target)) { e.c[f.at] = 0xD4200000u; continue; }	// (a 32-bit instruction ending the section)
 		const int32_t rel = (int32_t)iHostAt[(f.target - iBase) / iUnit] - (int32_t)f.at;
+		if (f.cond && (rel >= (1 << 18) || rel < -(1 << 18))) { e.c[f.at] = 0xD4200000u; continue; }
 		e.c[f.at] |= f.cond ? (((uint32_t)rel & 0x7FFFF) << 5) : ((uint32_t)rel & 0x3FFFFFF);
 		}
 	// the dispatch table: each guest word's host byte offset
-	const uint32_t tableBytes = (uint32_t)(e.Here() - iTableAdr) * 4;
-	e.c[iTableAdr] |= ((tableBytes >> 2) & 0x7FFFF) << 5;
+	const uint32_t tableOff = (uint32_t)e.Here() * 4;			// (the stubs start the section)
+	e.c[iTableAdr] |= (tableOff & 0xFFFF) << 5;
+	e.c[iTableAdr + 1] |= (tableOff >> 16) << 5;
 	for (size_t i = 0; i < iN; i++) e.Put((uint32_t)iHostAt[i] * 4);
 	if (e.c.over || iHostAt.over || iFix.over) return -1;		// the arena was too small
 	aOut.code = e.c.d; aOut.codeWords = e.c.size();
