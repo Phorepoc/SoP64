@@ -98,6 +98,7 @@ private:
 	unsigned Op2(uint32_t w, bool flagsLogical, bool& carryDone);
 	void LoadStore(uint32_t w);
 	void LoadStoreExtra(uint32_t w);
+	void ParallelAddSub(uint32_t w);
 	void BlockTransfer(uint32_t w);
 	void FixLogicalFlags(unsigned res);
 	// Thumb: one instruction at iPc (h2 = the next halfword); most map onto their A32 equivalent (A32), translated with
@@ -577,6 +578,8 @@ void Translator::One(uint32_t w)
 		const unsigned width = msb - lsb + 1;
 		e.Put(0x33000000u | (((32 - lsb) & 31) << 16) | ((width - 1) << 10) | ((n == 15 ? ZR : n) << 5) | d);	// bfi wd, wn|wzr
 		}
+	else if ((w & 0x0F800F10u) == 0x06000F10u && ((w >> 20) & 3) && ((w >> 5) & 7) != 5 && ((w >> 5) & 7) != 6)
+		ParallelAddSub(w);
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0F30u) e.Put(0x5AC00800u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0FB0u) e.Put(0x5AC00400u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV16
 	else if ((w & 0x0FFF0FF0u) == 0x06FF0F30u) e.Put(0x5AC00000u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// RBIT
@@ -715,6 +718,42 @@ void Translator::VAddr(uint32_t w, unsigned n, bool u, uint32_t off)
 	if (n == 15) { e.Const(XS1, ((iPc + 8) & ~3u) + (u ? off : -off)); return; }
 	if (off >= 4096) Bad("VFP offset");
 	e.AddSubImm(!u, false, XS1, n, off);
+	}
+
+// the ARMv6 parallel add / subtract (SADD16 ... UHSUB8) through the NEON unit on v28-v31 (guest VFP lives in v0-v15):
+// op1 = the kind (S modular, Q / UQ saturating, SH / UH halving), op2 = ADD16 ASX SAX SUB16 ADD8 SUB8. The GE flags
+// (for SEL) are not modelled.
+void Translator::ParallelAddSub(uint32_t w)
+	{
+	const unsigned op1 = (w >> 20) & 7, op2 = (w >> 5) & 7;
+	const unsigned n = R((w >> 16) & 0xF), d = R((w >> 12) & 0xF), m = R(w & 0xF);
+	const bool u = op1 & 4, bytes = op2 >= 4;
+	const unsigned kind = op1 & 3;					// 1 modular, 2 saturating, 3 halving
+	const unsigned V28 = 28, V29 = 29, V30 = 30, V31 = 31;
+	// three-same (64-bit): add / sub (modular), sqadd / uqadd / sqsub / uqsub, shadd / uhadd / shsub / uhsub
+	auto op = [&](bool sub, unsigned rd, unsigned rn, unsigned rm)
+		{
+		unsigned opc, uu = u;
+		if (kind == 1) { opc = 0x10; uu = sub; }
+		else if (kind == 2) opc = sub ? 0x05 : 0x01;
+		else opc = sub ? 0x04 : 0x00;
+		e.Put(0x0E200400u | (uu << 29) | ((bytes ? 0u : 1u) << 22) | (rm << 16) | (opc << 11) | (rn << 5) | rd);
+		};
+	e.Put(0x1E270000u | (n << 5) | V30);				// fmov s30, wn
+	e.Put(0x1E270000u | (m << 5) | V31);				// fmov s31, wm
+	if (op2 == 1 || op2 == 2)						// ASX / SAX: Rm's halves exchanged; one lane adds, one subtracts
+		{
+		e.Put(0x2E600800u | (V31 << 5) | V31);			// rev32 v31.4h, v31.4h
+		op(false, V28, V30, V31);
+		op(true, V29, V30, V31);
+		// ASX: hi = add, lo = sub; SAX: hi = sub, lo = add -> v28 takes lane 0 from the other
+		const unsigned lo = op2 == 1 ? V29 : V28, hi = op2 == 1 ? V28 : V29;
+		e.Put(0x6E000400u | (2u << 16) | (0u << 11) | (lo << 5) | hi);	// ins vhi.h[0], vlo.h[0]
+		e.Put(0x1E260000u | (hi << 5) | d);				// fmov wd, s(hi)
+		return;
+		}
+	op(op2 == 3 || op2 == 7, V28, V30, V31);
+	e.Put(0x1E260000u | (V28 << 5) | d);				// fmov wd, s28
 	}
 
 void Translator::Vfp(uint32_t w)

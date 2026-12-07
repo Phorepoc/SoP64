@@ -124,3 +124,22 @@ unsigned f_vmov2(unsigned a, unsigned b, unsigned c)
 	(void)c; return a ^ b;
 #endif
 	}
+/* the ARMv6 parallel add / subtract: k selects one of 18 */
+unsigned f_par(unsigned a, unsigned b, unsigned k)
+	{
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 6 && !defined(__thumb__)
+	unsigned r;
+#define P(i, ins) case i: __asm__(ins " %0, %1, %2" : "=r"(r) : "r"(a), "r"(b)); break;
+	switch (k)
+		{
+		P(0, "sadd16") P(1, "ssub16") P(2, "sasx") P(3, "ssax") P(4, "sadd8") P(5, "ssub8")
+		P(6, "qadd16") P(7, "qsub8") P(8, "qasx") P(9, "uqadd8") P(10, "uqsub16") P(11, "uqsax")
+		P(12, "shadd16") P(13, "shsub8") P(14, "shsax") P(15, "uhadd16") P(16, "uhsub8") P(17, "uhasx")
+		default: r = 0;
+		}
+#undef P
+	return r;
+#else
+	return a ^ b ^ k;
+#endif
+	}
