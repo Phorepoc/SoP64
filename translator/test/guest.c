@@ -143,3 +143,22 @@ unsigned f_par(unsigned a, unsigned b, unsigned k)
 	return a ^ b ^ k;
 #endif
 	}
+
+/* GE: each modular parallel op sets the APSR GE bits; SEL picks bytes by them */
+unsigned f_sel(unsigned a, unsigned b, unsigned k)
+	{
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 6 && !defined(__thumb__)
+	unsigned r, s;
+#define P(i, ins) case i: __asm__(ins " %0, %2, %3; sel %1, %2, %3" : "=&r"(r), "=&r"(s) : "r"(a), "r"(b)); break;
+	switch (k)
+		{
+		P(0, "sadd16") P(1, "ssub16") P(2, "sasx") P(3, "ssax") P(4, "sadd8") P(5, "ssub8")
+		P(6, "uadd16") P(7, "usub16") P(8, "uasx") P(9, "usax") P(10, "uadd8") P(11, "usub8")
+		default: r = s = 0;
+		}
+#undef P
+	return r ^ (s * 3u);
+#else
+	return a ^ b ^ k;
+#endif
+	}

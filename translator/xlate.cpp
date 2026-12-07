@@ -99,6 +99,9 @@ private:
 	void LoadStore(uint32_t w);
 	void LoadStoreExtra(uint32_t w);
 	void ParallelAddSub(uint32_t w);
+	void Ge(bool sub, unsigned rd, unsigned rn, unsigned rm, bool u, bool bytes);
+	void GeStore(unsigned from);
+	void Sel(uint32_t w);
 	void BlockTransfer(uint32_t w);
 	void FixLogicalFlags(unsigned res);
 	// Thumb: one instruction at iPc (h2 = the next halfword); most map onto their A32 equivalent (A32), translated with
@@ -125,7 +128,8 @@ private:
 	void IndirectTo(unsigned r) { e.Logical(1, false, XS0, ZR, r, 0, 0); ToDispatch(); }
 	void Stubs();
 	// VFP (VFPv2/v3-D16): guest d0-d15 in host v0-v15 (the low 64 bits); single s2n = lane 0, s2n+1 = lane 1 of v n.
-	// v27-v30 scratch; v31.s[0] = the FPSCR flags of the last compare (VMRS APSR_nzcv reads them).
+	// v27-v30 scratch; v31.s[0] = the FPSCR flags of the last compare (VMRS APSR_nzcv reads them); v31.s[1] = the
+	// APSR GE flags as a byte mask (0xFF per set GE bit), written by the modular parallel add / subtract, read by SEL.
 	void Vfp(uint32_t w);
 	unsigned VReadS(unsigned s, unsigned tmp);		// a guest single as a host scalar register (s<k> view)
 	void VWriteS(unsigned s, unsigned from);		// host s<from> -> guest single s
@@ -580,6 +584,8 @@ void Translator::One(uint32_t w)
 		}
 	else if ((w & 0x0F800F10u) == 0x06000F10u && ((w >> 20) & 3) && ((w >> 5) & 7) != 5 && ((w >> 5) & 7) != 6)
 		ParallelAddSub(w);
+	else if ((w & 0x0FF00FF0u) == 0x06800FB0u)
+		Sel(w);
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0F30u) e.Put(0x5AC00800u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV
 	else if ((w & 0x0FFF0FF0u) == 0x06BF0FB0u) e.Put(0x5AC00400u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// REV16
 	else if ((w & 0x0FFF0FF0u) == 0x06FF0F30u) e.Put(0x5AC00000u | (R(w & 0xF) << 5) | R((w >> 12) & 0xF));	// RBIT
@@ -721,15 +727,16 @@ void Translator::VAddr(uint32_t w, unsigned n, bool u, uint32_t off)
 	}
 
 // the ARMv6 parallel add / subtract (SADD16 ... UHSUB8) through the NEON unit on v28-v31 (guest VFP lives in v0-v15):
-// op1 = the kind (S modular, Q / UQ saturating, SH / UH halving), op2 = ADD16 ASX SAX SUB16 ADD8 SUB8. The GE flags
-// (for SEL) are not modelled.
+// op1 = the kind (S modular, Q / UQ saturating, SH / UH halving), op2 = ADD16 ASX SAX SUB16 ADD8 SUB8. The modular
+// kind also sets GE (v31.s[1], a byte mask): per lane, signed = the full result >= 0, unsigned add = the carry out,
+// unsigned subtract = no borrow -- each the sign of the halving form, which is exact at full precision.
 void Translator::ParallelAddSub(uint32_t w)
 	{
 	const unsigned op1 = (w >> 20) & 7, op2 = (w >> 5) & 7;
 	const unsigned n = R((w >> 16) & 0xF), d = R((w >> 12) & 0xF), m = R(w & 0xF);
 	const bool u = op1 & 4, bytes = op2 >= 4;
 	const unsigned kind = op1 & 3;					// 1 modular, 2 saturating, 3 halving
-	const unsigned V28 = 28, V29 = 29, V30 = 30, V31 = 31;
+	const unsigned V28 = 28, V29 = 29, V30 = 30, V31 = 27;	// v31 itself holds the flags
 	// three-same (64-bit): add / sub (modular), sqadd / uqadd / sqsub / uqsub, shadd / uhadd / shsub / uhsub
 	auto op = [&](bool sub, unsigned rd, unsigned rn, unsigned rm)
 		{
@@ -750,10 +757,50 @@ void Translator::ParallelAddSub(uint32_t w)
 		const unsigned lo = op2 == 1 ? V29 : V28, hi = op2 == 1 ? V28 : V29;
 		e.Put(0x6E000400u | (2u << 16) | (0u << 11) | (lo << 5) | hi);	// ins vhi.h[0], vlo.h[0]
 		e.Put(0x1E260000u | (hi << 5) | d);				// fmov wd, s(hi)
+		if (kind == 1)
+			{
+			Ge(false, V28, V30, V31, u, bytes);
+			Ge(true, V29, V30, V31, u, bytes);
+			e.Put(0x6E000400u | (2u << 16) | (0u << 11) | (lo << 5) | hi);	// ins vhi.h[0], vlo.h[0]
+			GeStore(hi);
+			}
 		return;
 		}
-	op(op2 == 3 || op2 == 7, V28, V30, V31);
+	const bool sub = op2 == 3 || op2 == 7;
+	op(sub, V28, V30, V31);
 	e.Put(0x1E260000u | (V28 << 5) | d);				// fmov wd, s28
+	if (kind == 1)
+		{
+		Ge(sub, V28, V30, V31, u, bytes);
+		GeStore(V28);
+		}
+	}
+
+// GE of one modular parallel op into vrd (a byte mask per lane): the halving form, then its sign
+void Translator::Ge(bool sub, unsigned rd, unsigned rn, unsigned rm, bool u, bool bytes)
+	{
+	const unsigned sz = bytes ? 0u : 1u;
+	e.Put(0x0E200400u | ((unsigned)u << 29) | (sz << 22) | (rm << 16) | ((sub ? 0x04u : 0x00u) << 11) | (rn << 5) | rd);	// [su]h(add|sub)
+	if (u && !sub)
+		e.Put(0x0E20A800u | (sz << 22) | (rd << 5) | rd);			// cmlt vrd, vrd, #0 (the carry)
+	else
+		e.Put(0x2E208800u | (sz << 22) | (rd << 5) | rd);			// cmge vrd, vrd, #0
+	}
+
+void Translator::GeStore(unsigned from)
+	{
+	e.Put(0x6E000400u | ((1u << 3 | 4u) << 16) | (0u << 11) | (from << 5) | 31);	// ins v31.s[1], vfrom.s[0]
+	}
+
+// SEL rd, rn, rm: each byte from rn where its GE bit is set, else from rm
+void Translator::Sel(uint32_t w)
+	{
+	const unsigned n = R((w >> 16) & 0xF), d = R((w >> 12) & 0xF), m = R(w & 0xF);
+	e.Put(0x1E270000u | (n << 5) | 30);					// fmov s30, wn
+	e.Put(0x1E270000u | (m << 5) | 27);					// fmov s27, wm
+	e.Put(0x6E000400u | (4u << 16) | ((1u << 2) << 11) | (31u << 5) | 28);	// ins v28.s[0], v31.s[1]
+	e.Put(0x2E601C00u | (27u << 16) | (30u << 5) | 28);			// bsl v28.8b, v30.8b, v27.8b
+	e.Put(0x1E260000u | (28u << 5) | d);					// fmov wd, s28
 	}
 
 void Translator::Vfp(uint32_t w)
@@ -779,7 +826,7 @@ void Translator::Vfp(uint32_t w)
 		if ((w >> 20) & 1)
 			{
 			e.Put(0x1E260000u | (VReadS(sm, V30) << 5) | rt);			// fmov wt, sm
-			e.Put(0x1E260000u | (VReadS(sm + 1, V31) << 5) | rt2);		// fmov wt2, sm+1
+			e.Put(0x1E260000u | (VReadS(sm + 1, 29) << 5) | rt2);		// fmov wt2, sm+1 (v29: v31 holds flags)
 			}
 		else
 			{
