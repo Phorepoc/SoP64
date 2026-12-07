@@ -38,6 +38,10 @@ const TInt KChunkMax = 256 << 20;			// address space for one process's translati
 const TInt KFirstSections = 64;				// code segments per process: the table doubles from here
 const TInt KMaxProcesses = 32;
 const TInt KPageSize = 4096;			// the arm64 kernel's page (4 KB granule)
+// the in-process lookup (page 0's trampoline): a guest -> host cache behind page 0, one 64-bit word per entry =
+// (host offset in the chunk << 32) | (guest + 1) -- zeroed memory never matches -- indexed by (guest >> 1) & mask
+const TInt KCacheEntries = 16384;
+const TInt KCacheOffset = KPageSize;
 
 struct TSection
 	{
@@ -142,11 +146,25 @@ TInt CreateChunk(TProcessXlate& aX, DProcess* aP)
 	aX.iChunk = c;
 	aX.iBase = (TLinAddr)c->Base(aP);
 	aX.iUsed = 0;
-	// page 0: the trampoline every translated section returns to (x30): svc #0x5A65, then brk should it fall through
-	const TLinAddr t = Grow(aX, KPageSize);
+	// page 0: the trampoline every translated section returns to (x30 = the chunk base, w16 = the guest target): the
+	// cache lookup -- a hit branches straight to the host code, in the process; a miss traps (svc #0x5A65) and the
+	// kernel translates / looks up, fills the entry and returns to the host code. x15 and x17 are free at an exit.
+	const TLinAddr t = Grow(aX, KCacheOffset + KCacheEntries * 8);
 	if (!t)
 		return KErrNoMemory;
-	const TUint32 tramp[2] = { 0xD4000001u | (0x5A65u << 5), 0xD4200000u };
+	const TUint32 tramp[] =
+		{
+		0xD3400000u | (1u << 16) | (14u << 10) | (16u << 5) | 17,			// ubfx x17, x16, #1, #14
+		0x8B000000u | (17u << 16) | (3u << 10) | (30u << 5) | 17,			// add x17, x30, x17, lsl #3
+		0xF9400000u | ((KCacheOffset / 8) << 10) | (17u << 5) | 15,			// ldr x15, [x17, #KCacheOffset]
+		0x51000400u | (15u << 5) | 17,							// sub w17, w15, #1 (= the guest)
+		0x6B000000u | (16u << 16) | (17u << 5) | 31,					// cmp w17, w16
+		0x54000001u | (3u << 5),							// b.ne miss
+		0x8B400000u | (15u << 16) | (32u << 10) | (30u << 5) | 17,			// add x17, x30, x15, lsr #32
+		0xD61F0000u | (17u << 5),							// br x17
+		0xD4000001u | (0x5A65u << 5),							// miss: svc #0x5A65
+		0xD4200000u,									// brk
+		};
 	kumemput((TAny*)t, tramp, sizeof(tramp));
 	Cache::IMB_Range(t, sizeof(tramp));
 	return KErrNone;
@@ -368,6 +386,13 @@ extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
 		const TLinAddr h = HostOf(*x, p, target);
 		if (h)
 			{
+			// the trampoline's cache: the key last (a racing reader of the same entry sees the old or no key)
+			const TLinAddr e = x->iBase + KCacheOffset + 8 * ((target >> 1) & (KCacheEntries - 1));
+			const TUint32 none = 0, key = target + 1, off = (TUint32)(h - x->iBase);
+			kumemput((TAny*)e, &none, 4);
+			kumemput((TAny*)(e + 4), &off, 4);
+			__asm__ __volatile__("dmb ish" : : : "memory");
+			kumemput((TAny*)e, &key, 4);
 			aF->iElr = h;
 			aF->iX[30] = x->iBase;
 			r = KErrNone;
