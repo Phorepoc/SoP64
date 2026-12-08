@@ -1203,7 +1203,16 @@ unsigned Translator::ThumbOne(uint32_t h, uint32_t h2)
 			switch ((h >> 8) & 3)
 				{
 			case 0:
-				if (rd == 15) Bad("Thumb ADD pc (a computed branch)");
+				if (rd == 15)
+					{
+					// ADD pc, rm: a computed branch (GCC's Thumb-1 jump tables) that stays in Thumb: pc reads as iPc + 4
+					if (rm == 15) Bad("Thumb ADD pc, pc");
+					e.Const(XS0, iPc + 4);
+					e.AddSubReg(false, false, XS0, XS0, R(rm), 0, 0);		// w16 = pc + rm
+					e.Put(0x32000000u | (XS0 << 5) | XS0);			// orr w16, w16, #1 (Thumb)
+					ToDispatch();
+					break;
+					}
 				A32(0xE0800000u | (rd << 16) | (rd << 12) | rm); break;
 			case 1: A32(0xE1500000u | (rd << 16) | rm); break;		// CMP
 			case 2:

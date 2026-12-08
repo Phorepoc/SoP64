@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef REF
-unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_tstpc(), f_shc(), f_v7(), f_fp(), f_fsum(), f_dsum(), f_atomic(), f_dsp(), f_vmov2(), f_par(), f_sel();
+unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_tstpc(), f_addpc(), f_shc(), f_v7(), f_fp(), f_fsum(), f_dsum(), f_atomic(), f_dsp(), f_vmov2(), f_par(), f_sel();
 typedef unsigned (*U3)(unsigned, unsigned, unsigned);
 #define CALL(f, a, b, c) (((U3)(void*)f)((unsigned)(a), (unsigned)(b), (unsigned)(c)))
 static char* low(unsigned n) { static char m[1 << 16]; (void)n; return m; }
@@ -122,6 +122,7 @@ int main()
 		printf("m64 %u %u = %u %u %u %u\n", i, j, CALL(f_mul64, xs[i], xs[j], 0), CALL(f_smul64, xs[i], xs[j], 0), CALL(f_mac64, xs[i], xs[j], xs[(i * j) % 7]), CALL(f_vsh, xs[i], j * 9, xs[j]));
 	for (unsigned i = 0; i < 7; i++) printf("clz %u = %u\n", i, CALL(f_clz, xs[i], 0, 0));
 	for (unsigned i = 0; i < 7; i++) printf("tstpc %u = %u\n", i, CALL(f_tstpc, xs[i], 0, 0));
+	for (unsigned i = 0; i < 12; i++) printf("addpc %u = %u\n", i, CALL(f_addpc, i, 0, 0));
 	for (unsigned k = 0; k < 7; k++) for (unsigned i = 0; i < 7; i++) for (unsigned s = 0; s < 70; s += 7) printf("shc %u %u %u = %u\n", k, i, s, CALL(f_shc, xs[i], s + (s > 60 ? 190 : 0), k));
 	printf("ll = %u\n", CALL(f_ll, v, 16, 0));
 	for (unsigned i = 0; i < 7; i++) for (unsigned j = 0; j < 7; j++) printf("v7 %u %u = %u\n", i, j, CALL(f_v7, xs[i], xs[j], 0));

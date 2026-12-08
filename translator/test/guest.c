@@ -37,6 +37,19 @@ unsigned f_tstpc(unsigned a)
 	return r;
 #endif
 	}
+/* a computed branch: Thumb "add pc, rm" (GCC's Thumb-1 jump tables); the A32 build gives the same result in C */
+unsigned f_addpc(unsigned a)
+	{
+#ifdef __thumb__
+	unsigned r;
+	__asm__ volatile(".syntax unified\n\tmovs %0, #3\n\tands %0, %1\n\tlsls %0, %0, #2\n\tadd pc, %0\n\tnop\n"
+		"\tmovs %0, #10\n\tb 2f\n\tmovs %0, #20\n\tb 2f\n\tmovs %0, #30\n\tb 2f\n\tmovs %0, #40\n\tb 2f\n2:\n\t.syntax divided"
+		: "=&l"(r) : "l"(a) : "cc");
+	return r + (a >> 2);
+#else
+	return 10 * ((a & 3) + 1) + (a >> 2);
+#endif
+	}
 /* (C = 1 before each: a zero amount keeps it) the shifter's carry of a register-shifted MOVS (k 0-3: LSL LSR ASR ROR) and of RRXS (k 4): value + carry */
 unsigned f_shc(unsigned a, unsigned s, unsigned k)
 	{
