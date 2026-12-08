@@ -83,8 +83,16 @@ static unsigned Gen(unsigned* w)
 		case 14:				/* VLDR/VSTR (f64 / f32), VLDM/VSTM IA from lr */
 			{
 			const unsigned l = Pick(2) << 20, u = Pick(2) << 23;
-			switch (Pick(3))
+			switch (Pick(5))
 				{
+			case 3: case 4:			/* VLDM/VSTM of singles or doubles, IA with writeback / DB! (lr re-based after) */
+				{
+				const unsigned dbl = Pick(2), db = Pick(2), sd = Pick(dbl ? 16 : 32), k = 1 + Pick((dbl ? 16 : 32) - sd < 8 ? (dbl ? 16 : 32) - sd : 8);
+				const unsigned v = dbl ? (sd << 12) | 0x100u | 2 * k : ((sd >> 1) << 12) | ((sd & 1) << 22) | k;
+				w[n++] = c | (db ? 0x0D200A00u : 0x0CA00A00u) | l | (14u << 16) | v;
+				w[n++] = 0xE28CEC02u;		/* add lr, r12, #0x200 */
+				break;
+				}
 			case 0: w[n++] = c | 0x0D000B00u | l | u | (14u << 16) | (Pick(16) << 12) | Pick(63); break;
 			case 1: { const unsigned sd = Pick(32); w[n++] = c | 0x0D000A00u | l | u | (14u << 16) | ((sd >> 1) << 12) | ((sd & 1) << 22) | Pick(64); break; }
 			default: { const unsigned d = Pick(16), k = 1 + Pick(16 - d); w[n++] = c | 0x0C800B00u | l | (14u << 16) | (d << 12) | 2 * k; break; }
@@ -126,10 +134,10 @@ static unsigned Gen(unsigned* w)
 		case 5:					/* multiplies */
 			{
 			unsigned lo = Reg(), hi = Reg(); if (hi == lo) hi = (lo + 1) % 12;
-			static const unsigned k[] = {0x00000090u, 0x00200090u, 0x00800090u, 0x00C00090u, 0x00A00090u, 0x00E00090u, 0x00100090u};
-			const unsigned t = k[Pick(7)];
-			if (t >= 0x00800090u) w[n++] = c | t | (hi << 16) | (lo << 12) | (Reg() << 8) | Reg();
-			else w[n++] = c | t | (lo << 16) | (t == 0x00200090u ? Reg() << 12 : 0) | (Reg() << 8) | Reg();	/* MUL: Ra = 0 */
+			static const unsigned k[] = {0x00000090u, 0x00200090u, 0x00800090u, 0x00C00090u, 0x00A00090u, 0x00E00090u, 0x00100090u, 0x00600090u, 0x00400090u};
+			const unsigned t = k[Pick(9)];							/* + MLS, UMAAL */
+			if (t >= 0x00800090u || t == 0x00400090u) w[n++] = c | t | (hi << 16) | (lo << 12) | (Reg() << 8) | Reg();
+			else w[n++] = c | t | (lo << 16) | (t == 0x00200090u || t == 0x00600090u ? Reg() << 12 : 0) | (Reg() << 8) | Reg();	/* MUL: Ra = 0 */
 			break;
 			}
 		case 6:					/* media: extends (rotated), reverses, CLZ, MOVW/MOVT */

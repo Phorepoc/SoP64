@@ -340,6 +340,9 @@ void Translator::DataProcTo(uint32_t w, unsigned op, bool s, unsigned d, unsigne
 
 void Translator::DataProc(uint32_t w)
 	{
+	// bits 7 and 4 both set (register form) = the multiply / extra load-store space: what One did not handle before
+	// this must trap, not read as a register-shifted data-processing instruction (MLS and UMAAL once did, silently)
+	if (!(w & (1u << 25)) && (w & 0x90u) == 0x90u) Bad("multiply / extra load-store (other)");
 	const unsigned op = (w >> 21) & 0xF, d = (w >> 12) & 0xF, n = (w >> 16) & 0xF;
 	const bool s = (w >> 20) & 1;
 	const bool logical = op == 0 || op == 1 || op == 8 || op == 9 || op == 12 || op == 13 || op == 14 || op == 15;
@@ -623,6 +626,20 @@ void Translator::One(uint32_t w)
 		if (s) e.MrsNzcv(XS1);
 		e.Madd(d, m, sreg, acc ? a : ZR);
 		if (s) FixLogicalFlags(d);
+		}
+	else if ((w & 0x0FF000F0u) == 0x00600090u)				// MLS: rd = ra - rn * rm
+		{
+		const unsigned d = R((w >> 16) & 0xF), a = R((w >> 12) & 0xF), sreg = R((w >> 8) & 0xF), m = R(w & 0xF);
+		e.Put(0x1B008000u | (sreg << 16) | (a << 10) | (m << 5) | d);		// msub wd, wm, ws, wa
+		}
+	else if ((w & 0x0FF000F0u) == 0x00400090u)				// UMAAL: hi:lo = rn * rm + lo + hi
+		{
+		const unsigned hi = R((w >> 16) & 0xF), lo = R((w >> 12) & 0xF), sreg = R((w >> 8) & 0xF), m = R(w & 0xF);
+		e.Put(0x9BA00000u | (sreg << 16) | (ZR << 10) | (m << 5) | XS0);	// umull x16, wm, ws
+		e.Put(0x8B204000u | (lo << 16) | (XS0 << 5) | XS0);			// add x16, x16, wlo, uxtw
+		e.Put(0x8B204000u | (hi << 16) | (XS0 << 5) | XS0);			// add x16, x16, whi, uxtw
+		e.Logical(1, false, lo, ZR, XS0, 0, 0);					// lo = w16
+		e.Put(0xD3400000u | (32u << 16) | (63u << 10) | (XS0 << 5) | hi);	// lsr xhi, x16, #32
 		}
 	else if ((w & 0x0F8000F0u) == 0x00800090u)				// UMULL / UMLAL / SMULL / SMLAL
 		{
