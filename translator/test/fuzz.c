@@ -143,9 +143,12 @@ static unsigned Gen(unsigned* w)
 		case 6:					/* media: extends (rotated), reverses, CLZ, MOVW/MOVT */
 			{
 			static const unsigned k[] = {0x06AF0070u, 0x06BF0070u, 0x06EF0070u, 0x06FF0070u, 0x06A00070u, 0x06B00070u,
-				0x06E00070u, 0x06F00070u, 0x06BF0F30u, 0x06BF0FB0u, 0x06FF0FB0u, 0x016F0F10u, 0x03000000u, 0x03400000u};
-			const unsigned t = k[Pick(14)];
-			if (t == 0x03000000u || t == 0x03400000u) w[n++] = c | t | (Pick(16) << 16) | (Reg() << 12) | Pick(4096);	/* MOVW / MOVT */
+				0x06E00070u, 0x06F00070u, 0x06BF0F30u, 0x06BF0FB0u, 0x06FF0FB0u, 0x016F0F10u, 0x03000000u, 0x03400000u,
+				0x06A00010u, 0x06E00010u};
+			const unsigned t = k[Pick(16)];
+			if (t == 0x06A00010u || t == 0x06E00010u)						/* SSAT / USAT, LSL or ASR */
+				w[n++] = c | t | (Pick(32) << 16) | (Reg() << 12) | (Pick(32) << 7) | (Pick(2) << 6) | Src();
+			else if (t == 0x03000000u || t == 0x03400000u) w[n++] = c | t | (Pick(16) << 16) | (Reg() << 12) | Pick(4096);	/* MOVW / MOVT */
 			else if ((t & 0xFFu) != 0x70u) w[n++] = c | t | (Reg() << 12) | Src();			/* REV, REV16, REVSH, CLZ */
 			else if ((t & 0x000F0000u) == 0x000F0000u) w[n++] = c | t | (Reg() << 12) | (Pick(4) << 10) | Src();	/* extend */
 			else w[n++] = c | t | (Src() << 16) | (Reg() << 12) | (Pick(4) << 10) | Src();			/* extend and add */

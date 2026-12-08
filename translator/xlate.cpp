@@ -677,6 +677,33 @@ void Translator::One(uint32_t w)
 		if (w & (1u << 22)) e.Put(0x72A00000u | (imm << 5) | d);		// movk wd, #imm, lsl 16
 		else e.Put(0x52800000u | (imm << 5) | d);				// movz wd, #imm
 		}
+	else if ((w & 0x0FA00030u) == 0x06A00010u)				// SSAT / USAT rd, #sat, rn {, lsl #imm | asr #imm}
+		{
+		// the operand (LSL #0-31, or ASR #1-32: #32 = #31 for a saturation), then a clamp with signed compares; the
+		// guest NZCV is kept in x15 around them (SSAT/USAT set only Q, which nothing translated reads)
+		const unsigned d = R((w >> 12) & 0xF), n = w & 0xF, sat = (w >> 16) & 0x1F, imm = (w >> 7) & 0x1F;
+		const bool asr = (w >> 6) & 1, u = (w >> 22) & 1;
+		if (n == 15) Bad("SSAT/USAT of pc");
+		e.MrsNzcv(XS2);
+		if (asr) e.Put(0x13007C00u | ((imm ? imm : 31) << 16) | (R(n) << 5) | XS0);		// asr w16, wn, #imm
+		else e.Put(0x53000000u | (((32 - imm) & 31) << 16) | ((31 - imm) << 10) | (R(n) << 5) | XS0);	// lsl w16, wn, #imm
+		const uint32_t hi = u ? (sat == 31 ? 0x7FFFFFFFu : (1u << sat) - 1) : (1u << sat) - 1;
+		e.Const(XS1, hi);
+		e.Put(0x6B000000u | (XS1 << 16) | (XS0 << 5) | 31);				// cmp w16, w17
+		e.Put(0x1A800000u | (XS0 << 16) | (12u << 12) | (XS1 << 5) | XS0);	// csel w16, w17, w16, gt
+		if (u)
+			{
+			e.Put(0x7100001Fu | (XS0 << 5));						// cmp w16, #0
+			e.Put(0x1A800000u | (XS0 << 16) | (11u << 12) | (ZR << 5) | d);	// csel wd, wzr, w16, lt
+			}
+		else
+			{
+			e.Const(XS1, ~((1u << sat) - 1));							// -2^sat
+			e.Put(0x6B000000u | (XS1 << 16) | (XS0 << 5) | 31);			// cmp w16, w17
+			e.Put(0x1A800000u | (XS0 << 16) | (11u << 12) | (XS1 << 5) | d);	// csel wd, w17, w16, lt
+			}
+		e.MsrNzcv(XS2);
+		}
 	else if ((w & 0x0F8003F0u) == 0x06800070u)				// SXT[AB]B/H, UXT[AB]B/H (rotated; Rn != pc = add)
 		{
 		const unsigned op = (w >> 20) & 7, n = (w >> 16) & 0xF, m = R(w & 0xF), rot = ((w >> 10) & 3) * 8;
