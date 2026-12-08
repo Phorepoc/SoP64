@@ -19,10 +19,10 @@ arm64 kernel. It is to Phorepoc what WoW64 is to 64-bit Windows: a compatibility
 
 - **Native AArch32**: the app's code runs on the CPU in AArch32 EL0. Only SoCs whose cores keep AArch32 at EL0 can
   do this (`ID_AA64PFR0_EL1.EL0 = 2`).
-- **Translation** (planned): AArch32 code translated to AArch64 for cores without AArch32. Ahead of time per code
-  segment where the code is known (E32Images are relocatable and their code sections are explicit), with a JIT
-  fallback for generated code. Guest registers r0-r14 map to w0-w14; the low-4 GB alias makes a guest address equal
-  to the host address. A translated `svc` reaches the same exec thunks as the native path.
+- **Translation**: AArch32 code translated to AArch64 for cores without AArch32. The kernel translates a code
+  section when a thread first enters it (E32Images are relocatable and their code sections are explicit); a JIT
+  fallback for generated code is not written yet. Guest registers r0-r14 map to w0-w14; the low-4 GB alias makes a
+  guest address equal to the host address. A translated `svc` reaches the same exec thunks as the native path.
 
 On SoCs with both, the native path is the reference the translator is checked against (the same tests run both
 ways and the results are compared).
@@ -40,7 +40,14 @@ The kernel half (vectors, the address-space alias, thunks, descriptor handling) 
 dormant without 32-bit processes. The 32-bit library set is built from the published 32-bit layer at the core commit
 the image pins (`recipes/prepare.sh`) and placed in the image at `Z:\sop64\`.
 
-## Translated execution (the plan for the next rungs)
+## Translated execution
+
+How the translation path works (it runs real apps; see the README's status):
+
+- **Sections**: A32 and Thumb sections are both translated; bit 0 of a branch target picks the kind, and calls between
+  the two go through the kernel's dispatch miss. Thumb-2 is not translated yet.
+- **Leaving and re-entering**: a section keeps a small cache of guest-to-host targets in its exit trampoline, so most
+  returns into already translated code stay in user mode.
 
 - **Where the translator runs**: in the kernel. Its core (`translator/xlate.cpp`) needs no library, and the kernel
   already knows every code segment (run address, size, relocated code). A translated code section is mapped into the

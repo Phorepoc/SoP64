@@ -19,7 +19,11 @@ benchmarking the two paths against each other and for diagnosing an SoC that beh
 - Native AArch32 path: real 32-bit apps run on a Cortex-A53 phone with the arm64 image (Calculator; SkyForce Reloaded
   installs from its signed SIS and plays). The kernel side lives in Phorepoc `adaptation-arm64` and `kernel-lp64`; the loader and
   descriptor handling in `core`.
-- Translation: not started.
+- Translation: real 32-bit apps run translated on the same phone with the mode set to Translate: SkyForce Reloaded
+  through its menus into gameplay, Super Miners. The kernel translates each code section when it is first entered
+  (A32 for ARMv5 to ARMv7 with VFPv2/v3, and Thumb-1 sections with BL/BLX interworking); Thumb-2 is not translated yet.
+  The translator's differential test runs every case natively and translated and compares the results, in three
+  modes (A32 ARMv7, A32 ARMv5, Thumb ARMv5).
 
 ## Building
 
