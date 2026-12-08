@@ -525,6 +525,38 @@ extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
 	return r;
 	}
 
+// the guest address whose translation holds host address aHostPc in the current process (0 = none): for the
+// exception dump (xa_exec.cpp DumpExcInfo), so a fault in translated code names its guest instruction. A section's host
+// code runs from iHost to its dispatch table; the table's offsets grow with the guest address, so a binary search finds
+// the last unit that starts at or before aHostPc. No lock: a diagnostic read in the faulting thread.
+extern "C" TUint32 Sop64XlateGuestOf(TUint64 aHostPc)
+	{
+	TProcessXlate* x = Find(TheCurrentThread->iOwningProcess, EFalse);
+	if (!x)
+		return 0;
+	for (TInt i = 0; i < x->iSections; i++)
+		{
+		const TSection& s = x->iSection[i];
+		if (aHostPc < s.iHost || aHostPc >= s.iTable)
+			continue;
+		const TUint32 off = (TUint32)(aHostPc - s.iHost);
+		TUint32 lo = 0, hi = s.iUnits;		// the answer is in [lo, hi)
+		while (hi - lo > 1)
+			{
+			const TUint32 mid = (lo + hi) / 2;
+			TUint32 v = 0;
+			if (Kern::SafeRead((const TAny*)(s.iTable + 4 * mid), &v, 4))
+				return 0;
+			if (v <= off)
+				lo = mid;
+			else
+				hi = mid;
+			}
+		return s.iGuest + lo * s.Unit() + (s.iThumb ? 1 : 0);
+		}
+	return 0;
+	}
+
 // the memory model unmapped a code segment from a 32-bit process (a DLL unloaded): a DLL loaded later can reuse its
 // addresses, so its translation must go. Called with the code segment lock held, so no DMutex here (Section() takes
 // that lock under ours): the cache entries are cleared now (plain user memory, a cache hit never reaches the kernel)
