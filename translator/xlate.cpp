@@ -104,6 +104,9 @@ private:
 	void Sel(uint32_t w);
 	void BlockTransfer(uint32_t w);
 	void FixLogicalFlags(unsigned res);
+	// true when no path from the A32 instruction after aPc reads the guest C or V flags before an instruction writes both
+	// (a flag-setting logical instruction then needs only N and Z)
+	bool CVDeadAfter(uint32_t aPc, int& aBudget) const;
 	// Thumb: one instruction at iPc (h2 = the next halfword); most map onto their A32 equivalent (A32), translated with
 	// pc reading as iPc + 4. Returns its length in halfwords.
 	unsigned ThumbOne(uint32_t h, uint32_t h2);
@@ -145,6 +148,60 @@ void Translator::FixLogicalFlags(unsigned res)
 	e.Put(0xD3400000u | (30u << 16) | (63u << 10) | (XS0 << 5) | XS0);	// lsr x16, x16, #30
 	e.Put(0xB3400000u | (34u << 16) | (1u << 10) | (XS0 << 5) | XS1);	// bfi x17, x16, #30, #2
 	e.MsrNzcv(XS1);
+	}
+
+// A short forward scan of the A32 code after aPc (both ways at a conditional branch, aBudget instructions in all).
+// Conservative: anything not known to leave C and V alone ends the scan as "live". BL kills them (the AAPCS does not
+// keep the flags across a call, and no callee reads them on entry).
+bool Translator::CVDeadAfter(uint32_t aPc, int& aBudget) const
+	{
+	for (uint32_t a = aPc + 4;; a += 4)
+		{
+		if (--aBudget < 0 || !Inside(a)) return false;
+		const uint32_t w = iW[(a - iBase) / 4];
+		const unsigned cond = w >> 28;
+		if (cond == 0xF) return false;
+		if (cond == 2 || cond == 3 || cond == 6 || cond == 7 || (cond >= 8 && cond <= 13)) return false;	// reads C or V
+		const unsigned kind = (w >> 25) & 7;
+		if (kind == 5)
+			{
+			if ((w >> 24) & 1) return true;						// BL
+			const uint32_t target = a + 8 + (uint32_t)((int32_t)(w << 8) >> 6);
+			if (!CVDeadAfter(target - 4, aBudget)) return false;
+			if (cond == 14) return true;
+			continue;
+			}
+		if (kind == 4)									// LDM/STM: no pc load
+			{
+			if (((w >> 20) & 1) && (w & 0x8000)) return false;
+			continue;
+			}
+		if (kind == 2 || (kind == 3 && !(w & 0x10)))					// LDR/STR
+			{
+			if (((w >> 12) & 0xF) == 15) return false;
+			if (kind == 3 && ((w >> 5) & 3) == 3 && ((w >> 7) & 0x1F) == 0) return false;	// RRX offset
+			continue;
+			}
+		if (kind == 0 && (w & 0x90) == 0x90)
+			{
+			if ((w & 0x60) == 0 || ((w >> 12) & 0xF) == 15) return false;		// multiplies, swaps; a pc load
+			continue;								// LDRH/STRH/LDRSB/LDRSH/LDRD/STRD
+			}
+		if (kind == 0 || kind == 1)
+			{
+			const unsigned op = (w >> 21) & 0xF;
+			const bool sf = (w >> 20) & 1;
+			if (op >= 8 && op <= 11 && !sf) return false;				// MRS/MSR/BX/CLZ/...
+			if (((w >> 12) & 0xF) == 15) return false;
+			if (kind == 0 && !(w & 0x10) && ((w >> 5) & 3) == 3 && ((w >> 7) & 0x1F) == 0) return false;	// RRX
+			if (op >= 5 && op <= 7) return false;					// ADC/SBC/RSC
+			const bool arith = op == 2 || op == 3 || op == 4 || op == 10 || op == 11;
+			if (sf && arith) { if (cond == 14) return true; continue; }		// writes C and V
+			if (sf) return false;							// a logical S: C maybe, V kept
+			continue;
+			}
+		return false;
+		}
 	}
 
 // Operand 2 of a data-processing instruction as a plain register (w16 when it needs computing). For a logical S
@@ -294,7 +351,9 @@ void Translator::DataProc(uint32_t w)
 		if (op == 13 && !s && !(w & (1u << 25)) && ((w >> 4) & 0xFF) == 0 && (w & 0xF) != 15) { IndirectTo(w & 0xF); return; }
 		if (s) Bad("data processing into pc with S (an exception return)");
 		}
-	const bool fl = s && logical;
+	int budget = 24;
+	const bool nzOnly = s && logical && !iThumb && d != 15 && CVDeadAfter(iPc, budget);	// C and V dead: N, Z only
+	const bool fl = s && logical && !nzOnly;
 	if (fl) e.MrsNzcv(XS1);
 	unsigned rn = ZR;
 	if (op != 13 && op != 15)
@@ -320,6 +379,38 @@ void Translator::DataProc(uint32_t w)
 		if (v < 4096) { e.AddSubImm(sub, s, dd, rn, v); return; }
 		if ((-v) < 4096 && v) { e.AddSubImm(!sub, s, dd, rn, -v); if (s) Bad("negated immediate with flags"); return; }
 		}
+	if (!(w & (1u << 25)) && !(w & 0x10) && !fl && d != 15 && op != 3 && op != 5 && op != 6 && op != 7)
+		{
+		// a register shifted by an immediate (1..31): AArch64's shifted-register operand (ROR only for the logical ones)
+		const unsigned type = (w >> 5) & 3, amt = (w >> 7) & 0x1F, m = w & 0xF;
+		const bool arith = op == 2 || op == 4 || op == 10 || op == 11;
+		if (amt && m != 15 && !(arith && type == 3))
+			{
+			switch (op)
+				{
+			case 0: e.Logical(0, false, d, rn, m, type, amt); break;
+			case 1: e.Logical(2, false, d, rn, m, type, amt); break;
+			case 2: e.AddSubReg(true, s, d, rn, m, type, amt); break;
+			case 4: e.AddSubReg(false, s, d, rn, m, type, amt); break;
+			case 8: e.Logical(3, false, ZR, rn, m, type, amt); return;		// TST (nzOnly here)
+			case 9: e.Logical(2, false, XS0, rn, m, type, amt); e.Logical(3, false, ZR, XS0, XS0, 0, 0); return;
+			case 10: e.AddSubReg(true, true, ZR, rn, m, type, amt); return;
+			case 11: e.AddSubReg(false, true, ZR, rn, m, type, amt); return;
+			case 12: e.Logical(1, false, d, rn, m, type, amt); break;
+			case 13: e.Logical(1, false, d, ZR, m, type, amt); break;
+			case 14: e.Logical(0, true, d, rn, m, type, amt); break;
+			case 15: e.Logical(1, true, d, ZR, m, type, amt); break;
+				}
+			if (nzOnly) e.Logical(3, false, ZR, d, d, 0, 0);
+			return;
+			}
+		}
+	if ((op == 13 || op == 15) && (w & (1u << 25)) && !s && d != 15)		// MOV/MVN #imm: the constant into rd
+		{
+		const uint32_t v = Ror32(w & 0xFF, ((w >> 8) & 0xF) * 2);
+		e.Const(d, op == 13 ? v : ~v);
+		return;
+		}
 	const unsigned m = Op2(w, fl, carry);
 	const unsigned d0 = d;
 	if (d == 15 && !test) { DataProcTo(w, op, s, XS0, rn, m); ToDispatch(); return; }	// add pc, pc, rN, lsl #2 ...
@@ -334,8 +425,8 @@ void Translator::DataProc(uint32_t w)
 	case 5: e.AdcSbc(false, s, d, rn, m); break;			// ADC
 	case 6: e.AdcSbc(true, s, d, rn, m); break;			// SBC
 	case 7: e.AdcSbc(true, s, d, m, rn); break;			// RSC
-	case 8: e.Logical(0, false, XS0, rn, m, 0, 0); FixLogicalFlags(XS0); return;	// TST
-	case 9: e.Logical(2, false, XS0, rn, m, 0, 0); FixLogicalFlags(XS0); return;	// TEQ
+	case 8: e.Logical(0, false, XS0, rn, m, 0, 0); if (nzOnly) e.Logical(3, false, ZR, XS0, XS0, 0, 0); else FixLogicalFlags(XS0); return;	// TST
+	case 9: e.Logical(2, false, XS0, rn, m, 0, 0); if (nzOnly) e.Logical(3, false, ZR, XS0, XS0, 0, 0); else FixLogicalFlags(XS0); return;	// TEQ
 	case 10: e.AddSubReg(true, true, ZR, rn, m, 0, 0); return;	// CMP
 	case 11: e.AddSubReg(false, true, ZR, rn, m, 0, 0); return;	// CMN
 	case 12: e.Logical(1, false, d, rn, m, 0, 0); break;		// ORR
@@ -344,6 +435,7 @@ void Translator::DataProc(uint32_t w)
 	case 15: e.Logical(1, true, d, ZR, m, 0, 0); break;		// MVN
 		}
 	if (fl) FixLogicalFlags(d);
+	if (nzOnly) e.Logical(3, false, ZR, d, d, 0, 0);			// tst wd, wd
 	}
 
 // LDR/STR/LDRB/STRB: the effective address in w17, the access through x17
@@ -377,6 +469,8 @@ void Translator::LoadStore(uint32_t w)
 		unsigned base = n;
 		if (n == 15) { e.Const(XS1, iPc + 8); base = XS1; }		// ldr pc, [pc, rm, lsl #2] (a jump table)
 		if (reg) e.AddSubReg(!u, false, XS1, base, offReg, 0, 0);
+		else if (imm == 0 && !writeback) { e.Mem(l ? (b ? AA64_LDRB : AA64_LDR) : (b ? AA64_STRB : AA64_STR), t == 15 ? XS0 : t, base);
+			if (t == 15) { if (!l || b) Bad("store of pc / byte load of pc"); ToDispatch(); } return; }	// [Rn]
 		else e.AddSubImm(!u, false, XS1, base, imm);			// w17 = Rn +/- offset
 		if (!p) { e.Logical(1, false, XS0, ZR, n, 0, 0); }		// post-indexed: the access is at Rn (w16)
 		}
@@ -421,6 +515,7 @@ void Translator::LoadStoreExtra(uint32_t w)
 		return;
 		}
 	(void)dual;
+	if (i && p && !wb && !(((w >> 4) & 0xF0) | (w & 0xF))) { e.Mem(kind, t, n); return; }	// [Rn]
 	if (i) e.AddSubImm(!u, false, XS1, n, ((w >> 4) & 0xF0) | (w & 0xF));
 	else e.AddSubReg(!u, false, XS1, n, R(w & 0xF), 0, 0);
 	if (!p) e.Logical(1, false, XS0, ZR, n, 0, 0);

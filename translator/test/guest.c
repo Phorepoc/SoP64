@@ -50,6 +50,9 @@ unsigned f_shc(unsigned a, unsigned s, unsigned k)
 	case 1: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, lsr %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
 	case 2: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, asr %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
 	case 3: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, ror %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
+	/* flag liveness: C read after a branch (kept); C overwritten on every path (N and Z only) */
+	case 5: __asm__ volatile("cmp %3, %3\n\tmovs %0, %2, lsl #1\n\tbne 1f\n\tadd %0, %0, #1\n1:\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
+	case 6: __asm__ volatile("movs %0, %2, lsl #1\n\tbne 1f\n\tadd %0, %0, #1\n1:\tcmp %0, %3\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
 	default: __asm__ volatile("cmp %3, #1\n\tmovs %0, %2, rrx\n\tmov %1, #0\n\tadc %1, %1, #0" : "=&r"(r), "=&r"(c) : "r"(a), "r"(s) : "cc"); break;
 		}
 	return r * 2 + c;
