@@ -471,6 +471,12 @@ void Translator::LoadStore(uint32_t w)
 		if (reg) e.AddSubReg(!u, false, XS1, base, offReg, 0, 0);
 		else if (imm == 0 && !writeback) { e.Mem(l ? (b ? AA64_LDRB : AA64_LDR) : (b ? AA64_STRB : AA64_STR), t == 15 ? XS0 : t, base);
 			if (t == 15) { if (!l || b) Bad("store of pc / byte load of pc"); ToDispatch(); } return; }	// [Rn]
+		else if (u && !writeback && t != 15 && (b || !(imm & 3)))
+			{
+			// [Rn, #+imm]: the AArch64 scaled offset. Rn + imm passes 4 GB only for Rn in the top 4 KB (never user memory)
+			e.MemOff(l ? (b ? AA64_LDRB : AA64_LDR) : (b ? AA64_STRB : AA64_STR), t, base, b ? imm : imm / 4);
+			return;
+			}
 		else e.AddSubImm(!u, false, XS1, base, imm);			// w17 = Rn +/- offset
 		if (!p) { e.Logical(1, false, XS0, ZR, n, 0, 0); }		// post-indexed: the access is at Rn (w16)
 		}
@@ -516,6 +522,12 @@ void Translator::LoadStoreExtra(uint32_t w)
 		}
 	(void)dual;
 	if (i && p && !wb && !(((w >> 4) & 0xF0) | (w & 0xF))) { e.Mem(kind, t, n); return; }	// [Rn]
+	if (i && p && !wb && u && !dual)						// [Rn, #+imm]: scaled (halfwords by 2)
+		{
+		const uint32_t off = ((w >> 4) & 0xF0) | (w & 0xF);
+		const bool half = kind != AA64_LDRSB;
+		if (!half || !(off & 1)) { e.MemOff(kind, t, n, half ? off / 2 : off); return; }
+		}
 	if (i) e.AddSubImm(!u, false, XS1, n, ((w >> 4) & 0xF0) | (w & 0xF));
 	else e.AddSubReg(!u, false, XS1, n, R(w & 0xF), 0, 0);
 	if (!p) e.Logical(1, false, XS0, ZR, n, 0, 0);
