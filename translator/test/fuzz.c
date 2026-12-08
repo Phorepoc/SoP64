@@ -40,11 +40,31 @@ static unsigned Gen(unsigned* w)
 	w[n++] = 0xE28CEC02u;				/* add lr, r12, #0x200 */
 	w[n++] = 0xEEB40B41u;				/* vcmp.f64 d0, d1: FPSCR flags from this case (a VMRS may run before any compare) */
 	const unsigned body = n;
+	unsigned start[BODY + 1], bAt[BODY], bTo[BODY], nb = 0;	/* branches land on whole generated operations */
 	for (unsigned i = 0; i < BODY; i++)
 		{
+		start[i] = n;
 		const unsigned c = Cond() << 28;
-		switch (Pick(16))
+		switch (Pick(18))
 			{
+		case 16: case 17:			/* register offsets and writeback: [lr, +-rx (lsl)], [lr, #imm]!, [lr], #imm */
+			{
+			const unsigned x = Reg(), t = (x + 1 + Pick(11)) % 12, l = Pick(2), u = Pick(2) << 23;
+			w[n++] = 0xE200003Cu | (x << 16) | (x << 12);	/* and rx, rx, #0x3c: a small index */
+			switch (Pick(4))
+				{
+			case 0: { const unsigned b = Pick(2), sh = b ? 0 : Pick(2);			/* LDR/STR(B) [lr, +-rx, lsl #0/1] */
+				w[n++] = c | 0x07000000u | u | (b << 22) | (l << 20) | (14u << 16) | (t << 12) | (sh << 7) | x; break; }
+			case 1: { const unsigned sh = l ? 1 + Pick(3) : 1;					/* LDRH/STRH/LDRSB/LDRSH [lr, +-rx] */
+				w[n++] = c | 0x01000090u | u | (l << 20) | (14u << 16) | (t << 12) | (sh << 5) | x; break; }
+			case 2:											/* LDR/STR [lr, #+-imm]! (word) */
+				w[n++] = c | 0x05200000u | u | (l << 20) | (14u << 16) | (t << 12) | (4 * Pick(16)); break;
+			default:										/* LDR/STR(B) [lr], #+-imm */
+				w[n++] = c | 0x04000000u | u | (Pick(2) << 22) | (l << 20) | (14u << 16) | (t << 12) | (4 * Pick(16)); break;
+				}
+			w[n++] = 0xE28CEC02u;				/* add lr, r12, #0x200: back to the middle of the scratch */
+			break;
+			}
 		case 13:				/* LDM/STM from lr (no writeback), LDRD/STRD [lr, #+-imm8] */
 			{
 			const unsigned u = Pick(2);
@@ -186,11 +206,14 @@ static unsigned Gen(unsigned* w)
 			{
 			const unsigned left = BODY - i;
 			const unsigned k = Pick(left < 4 ? left : 4);
-			w[n++] = c | 0x0A000000u | ((k - 1) & 0xFFFFFFu);
+			bAt[nb] = n; bTo[nb++] = i + 1 + k;
+			w[n++] = c | 0x0A000000u;
 			break;
 			}
 			}
 		}
+	start[BODY] = n;
+	for (unsigned j = 0; j < nb; j++) w[bAt[j]] |= (start[bTo[j]] - bAt[j] - 2) & 0xFFFFFFu;
 	if (getenv("FUZZ_CUT"))					/* bisecting a case: the body from instruction FUZZ_CUT on = nops */
 		for (unsigned i = body + (unsigned)atoi(getenv("FUZZ_CUT")); i < n; i++) w[i] = 0xE1A00000u;
 	w[n++] = 0xE88C0FFFu;				/* stm r12, {r0-r11} */
