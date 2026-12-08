@@ -64,7 +64,13 @@ struct TProcessXlate
 	TInt iSections;
 	TInt iCapacity;
 	TSection* iSection;		// (kernel heap; an app's closure is ~ 100 DLLs, each with its A32 and maybe a Thumb section)
+	// code segments unmapped since the last lookup (TheDeadLock): their sections go at the next Section() call
+	TInt iDead;				// entries used; > KMaxDead = overflowed: drop every section
+	TUint32 iDeadBase[8];
+	TUint32 iDeadSize[8];
 	};
+const TInt KMaxDead = 8;
+NFastMutex TheDeadLock;
 
 TProcessXlate TheTable[KMaxProcesses];
 TInt TheNextVictim;
@@ -219,6 +225,31 @@ void BufFree(TUint8* aBuf, DChunk*& aChunk)
 // the section of aGuest (aThumb: its Thumb translation): found, or translated now (its code segment's text)
 const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool aThumb)
 	{
+	if (aX.iDead)
+		{
+		// drop the sections of unmapped code segments (Sop64XlateCodeUnmapped queued them); their host code stays in
+		// the chunk, unreachable (the cache entries went at the unmap)
+		TUint32 base[KMaxDead], size[KMaxDead];
+		NKern::FMWait(&TheDeadLock);
+		const TInt dead = aX.iDead;
+		for (TInt i = 0; i < dead && i < KMaxDead; i++) { base[i] = aX.iDeadBase[i]; size[i] = aX.iDeadSize[i]; }
+		aX.iDead = 0;
+		NKern::FMSignal(&TheDeadLock);
+		TInt kept = 0;
+		for (TInt i = 0; i < aX.iSections; i++)
+			{
+			const TSection& s = aX.iSection[i];
+			TBool gone = dead > KMaxDead;
+			for (TInt j = 0; !gone && j < dead; j++)
+				gone = s.iGuest < base[j] + size[j] && base[j] < s.iGuest + s.Unit() * s.iUnits;
+			if (gone)
+				Kern::Printf("[sop64] dropped the translation of %08x+%x (its code segment was unmapped)", s.iGuest,
+					s.Unit() * s.iUnits);
+			else
+				aX.iSection[kept++] = s;
+			}
+		aX.iSections = kept;
+		}
 	for (TInt i = 0; i < aX.iSections; i++)
 		{
 		const TSection& s = aX.iSection[i];
@@ -478,6 +509,44 @@ extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
 	if (r != KErrNone)
 		Kern::Printf("[sop64] translated code went to %08x: no translation", target);
 	return r;
+	}
+
+// the memory model unmapped a code segment from a 32-bit process (a DLL unloaded): a DLL loaded later can reuse its
+// addresses, so its translation must go. Called with the code segment lock held, so no DMutex here (Section() takes
+// that lock under ours): the cache entries are cleared now (plain user memory, a cache hit never reaches the kernel)
+// and the range is queued for Section(), which drops the sections under our lock.
+extern "C" void Sop64XlateCodeUnmapped(DProcess* aP, TUint32 aBase, TUint32 aSize)
+	{
+	TProcessXlate* x = NULL;
+	for (TInt i = 0; i < KMaxProcesses && !x; i++)
+		if (TheTable[i].iProcessId == aP->iId)
+			x = &TheTable[i];
+	if (!x || !x->iTranslated || !aSize)
+		return;
+	NKern::FMWait(&TheDeadLock);
+	if (x->iDead < KMaxDead)
+		{
+		x->iDeadBase[x->iDead] = aBase;
+		x->iDeadSize[x->iDead] = aSize;
+		}
+	x->iDead++;
+	NKern::FMSignal(&TheDeadLock);
+	if (TheCurrentThread->iOwningProcess != aP)
+		{
+		// another process unmapping it (the process is dying: nothing runs its code any more)
+		Kern::Printf("[sop64] %08x+%x unmapped from another process: its cache entries stay", aBase, aSize);
+		return;
+		}
+	TUint32 block[128];			// 64 entries: (key, offset) pairs
+	const TUint32 none = 0;
+	for (TInt i = 0; i < KCacheEntries; i += 64)
+		{
+		const TLinAddr e = x->iBase + KCacheOffset + 8 * i;
+		kumemget(block, (const TAny*)e, sizeof block);
+		for (TInt j = 0; j < 64; j++)
+			if (block[2 * j] && block[2 * j] - 1 - aBase < aSize)
+				kumemput((TAny*)(e + 8 * j), &none, 4);
+		}
 	}
 
 extern "C" void Sop64XlateTrap(SA64UserFrame* aF, TUint64 aEsr)
