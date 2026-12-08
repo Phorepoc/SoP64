@@ -158,8 +158,10 @@ TInt CreateChunk(TProcessXlate& aX, DProcess* aP)
 		0x8B000000u | (17u << 16) | (3u << 10) | (30u << 5) | 17,			// add x17, x30, x17, lsl #3
 		0xF9400000u | ((KCacheOffset / 8) << 10) | (17u << 5) | 15,			// ldr x15, [x17, #KCacheOffset]
 		0x51000400u | (15u << 5) | 17,							// sub w17, w15, #1 (= the guest)
-		0x6B000000u | (16u << 16) | (17u << 5) | 31,					// cmp w17, w16
-		0x54000001u | (3u << 5),							// b.ne miss
+		// no flags: the guest NZCV is live across an exit (RVCT's 64-bit compares and the VFP compare helpers return
+		// their result in the flags; "cmp" here turned a "blt" after such a call around)
+		0x4A000000u | (16u << 16) | (17u << 5) | 17,					// eor w17, w17, w16
+		0x35000000u | (3u << 5) | 17,							// cbnz w17, miss
 		0x8B400000u | (15u << 16) | (32u << 10) | (30u << 5) | 17,			// add x17, x30, x15, lsr #32
 		0xD61F0000u | (17u << 5),							// br x17
 		0xD4000001u | (0x5A65u << 5),							// miss: svc #0x5A65
