@@ -507,7 +507,9 @@ extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
 	Unlock();
 	NKern::ThreadLeaveCS();
 	if (r != KErrNone)
-		Kern::Printf("[sop64] translated code went to %08x: no translation", target);
+		Kern::Printf("[sop64] translated code went to %08x: no translation (r0 %08x r1 %08x r2 %08x r3 %08x r12 %08x lr %08x)",
+			target, (TUint32)aF->iX[0], (TUint32)aF->iX[1], (TUint32)aF->iX[2], (TUint32)aF->iX[3], (TUint32)aF->iX[12],
+			(TUint32)aF->iX[14]);
 	return r;
 	}
 
