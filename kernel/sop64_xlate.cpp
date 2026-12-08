@@ -57,6 +57,7 @@ struct TProcessXlate
 	{
 	TUint iProcessId;		// 0 = free
 	TBool iTranslated;		// the per-process decision (made at its first thread)
+	TInt iTrace;			// cross-section transfers still to log (the mode value's bits 8+; 0 = none)
 	DChunk* iChunk;
 	TLinAddr iBase;			// the chunk's user address
 	TInt iUsed;				// bytes in use (page 0 = the trampoline)
@@ -346,10 +347,13 @@ extern "C" TInt Sop64XlateThreadEntry(DThread* aT, TUint32 aGuestPc, TUint32 /*a
 	if (!x)
 		{
 		// the decision, once per process: Translate, or Auto on a SoC without native AArch32
-		const TInt mode = ReadMode(KSop64ModeKey, KSop64ModeAuto);
+		// bits 8+ of the mode value = a trace budget: that many cross-section transfers (calls and returns between
+		// translated sections) are logged with r0-r3 and lr, and bypass the trampoline's cache meanwhile
+		const TInt modeValue = ReadMode(KSop64ModeKey, KSop64ModeAuto), mode = modeValue & 0xFF;
 		const TInt caps = ReadMode(KSop64CapsKey, KSop64CapNative);
 		x = Find(p, ETrue);
 		x->iTranslated = mode == KSop64ModeTranslate || (mode == KSop64ModeAuto && !(caps & KSop64CapNative));
+		x->iTrace = x->iTranslated ? (modeValue >> 8) : 0;
 		Kern::Printf("[sop64] %O: mode %d caps %d -> %s", p, mode, caps, x->iTranslated ? "translated" : "native AArch32");
 		if (x->iTranslated && CreateChunk(*x, p) != KErrNone)
 			{
@@ -375,6 +379,50 @@ extern "C" TInt Sop64XlateThreadEntry(DThread* aT, TUint32 aGuestPc, TUint32 /*a
 	return r;
 	}
 
+// reads (guest addresses, seen at KSop64AliasBase + x) only inside [sp, the stack's top): the committed part of the
+// guest stack (an exception in the miss handler cannot be trapped here: XTRAP kills the thread on this port)
+TUint32 TheTraceSp, TheTraceTop;
+TInt SafeGet(TAny* aDst, TUint32 aSrc, TInt aLen)
+	{
+	if (aSrc < TheTraceSp || aSrc + (TUint32)aLen > TheTraceTop || aSrc + (TUint32)aLen < aSrc)
+		return KErrArgument;
+	kumemget(aDst, (const TAny*)(KSop64AliasBase + aSrc), aLen);
+	return KErrNone;
+	}
+
+// the trace's view of a guest pointer (on the stack) that may be a 16-bit descriptor (TBufC, TPtrC, TPtr, TBuf, TPtr to an HBufC):
+// up to 60 characters as ASCII in aOut, or an empty string when it does not look like one
+void TraceDes(TUint32 aAddr, char* aOut)
+	{
+	aOut[0] = 0;
+	if (aAddr < 0x1000 || (aAddr & 3))
+		return;
+	TUint32 h[3];
+	if (SafeGet(h, aAddr, 12) != KErrNone)
+		return;
+	const TUint32 type = h[0] >> 28, len = h[0] & 0x0FFFFFFFu;
+	if (len == 0 || len > 256 || type > 4)
+		return;
+	TUint32 data = type == 0 ? aAddr + 4 : type == 1 ? h[1] : type == 3 ? aAddr + 8 : h[2];
+	if (type == 4)
+		data += 4;
+	TUint16 c[60];
+	const TUint32 n = len < 60 ? len : 60;
+	if (SafeGet(c, data, 2 * n) != KErrNone)
+		return;
+	TUint32 i = 0;
+	for (; i < n; i++)
+		{
+		if (c[i] < 0x20 || c[i] > 0x7E)
+			{
+			aOut[0] = 0;
+			return;
+			}
+		aOut[i] = (char)c[i];
+		}
+	aOut[i] = 0;
+	}
+
 extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
 	{
 	DProcess* p = TheCurrentThread->iOwningProcess;
@@ -386,7 +434,32 @@ extern "C" TInt Sop64XlateMiss(SA64UserFrame* aF)
 	if (x && x->iTranslated)
 		{
 		const TLinAddr h = HostOf(*x, p, target);
-		if (h)
+		if (h && x->iTrace > 0)
+			{
+			// only the EXE's own transfers are logged (calls out of it: lr in it; returns into it: the target in it;
+			// EXEs link below the DLL area); the rest still bypass the cache, so no call of the EXE's is missed
+			const TUint32 lr = (TUint32)aF->iX[14];
+			if (target < 0x70000000u || lr < 0x70000000u)
+				{
+				x->iTrace--;
+				char d1[64], d2[64];
+				TheTraceSp = (TUint32)aF->iX[13];
+				const DThread* t = TheCurrentThread;
+				TUint64 top = (TUint64)t->iUserStackRunAddress + (TUint64)t->iUserStackSize;
+				if (top >= (TUint64)KSop64AliasBase)
+					top -= (TUint64)KSop64AliasBase;
+				TheTraceTop = (top > TheTraceSp && top - TheTraceSp <= 0x100000u) ? (TUint32)top : TheTraceSp;	// unknown: none
+				TraceDes((TUint32)aF->iX[1], d1);
+				TraceDes((TUint32)aF->iX[2], d2);
+				Kern::Printf("[sop64tr] %08x r0 %08x r1 %08x r2 %08x r3 %08x lr %08x sp %08x%s%s%s%s", target, (TUint32)aF->iX[0],
+				(TUint32)aF->iX[1], (TUint32)aF->iX[2], (TUint32)aF->iX[3], (TUint32)aF->iX[14], (TUint32)aF->iX[13],
+				d1[0] ? " r1=" : "", d1, d2[0] ? " r2=" : "", d2);
+				}
+			aF->iElr = h;
+			aF->iX[30] = x->iBase;
+			r = KErrNone;
+			}
+		else if (h)
 			{
 			// the trampoline's cache: the key last (a racing reader of the same entry sees the old or no key)
 			const TLinAddr e = x->iBase + KCacheOffset + 8 * ((target >> 1) & (KCacheEntries - 1));
