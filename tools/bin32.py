@@ -5,9 +5,10 @@
 """bin32.py <in> <out> [--caps HEX] -- makes a 32-bit Phorepoc E32Image loadable from SoP64's 32-bit library set.
 
 The 32-bit component build (the pdk emitter) writes a DLL's export table after the code, with link addresses, and
-leaves the capabilities to rombuild (0 in the file). SoP64 loads these images with the RAM loader, which expects:
+leaves the capabilities to rombuild (0 in the file) unless the mmp states them. SoP64 loads these images with the RAM loader, which expects:
   * the export table inside the code section, one text relocation per export (the layout of a RAM-loaded image);
   * the capabilities in the header: a RAM loader refuses a process whose DLLs do not cover its capabilities (-46).
+    An image's own capabilities are kept; an image with none gets all of them.
 The import section, the data section and its relocations are carried through unchanged; an exported variable (an
 export in the data section) gets a data relocation. Compressed images are refused.
 Needs PHOREPOC_PDK (the pdk checkout: tools/emitter/e32image.py).
@@ -94,7 +95,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--caps", type=lambda s: int(s, 16), default=ALL_CAPS)
+    ap.add_argument("--caps", type=lambda s: int(s, 16), default=None,
+                    help="capabilities to set (default: the image's own, or all when the build left them to rombuild)")
     a = ap.parse_args(argv)
     img = bytearray(open(a.src, "rb").read())
     probe = bytearray(img)
@@ -102,7 +104,12 @@ def main(argv=None):
     if probe[0x14:0x18] != img[0x14:0x18]:
         sys.exit("bin32: %s: header CRC does not verify (not an E32Image?)" % a.src)
     out = bytearray(exports_in_code(img))
-    struct.pack_into("<Q", out, 0x88, a.caps)
+    caps = a.caps
+    if caps is None:
+        # an image that states its capabilities (an EXE's mmp CAPABILITY) keeps them: raising an EXE to all
+        # capabilities makes every DLL it links fail the RAM loader's check (-46) unless that DLL has TCB too
+        caps = struct.unpack_from("<Q", img, 0x88)[0] or ALL_CAPS
+    struct.pack_into("<Q", out, 0x88, caps)
     set_header_crc(out)
     open(a.dst, "wb").write(bytes(out))
 
