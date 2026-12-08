@@ -272,10 +272,22 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 	// the kernel sees a 32-bit process's memory at KSop64AliasBase + x (kern_priv.h): code segments, user copies
 	DCodeSeg* cs = Kern::CodeSegFromAddress(KSop64AliasBase + aGuest, aP);
 	const TUint32 base = cs ? (TUint32)cs->iRunAddress : 0, size = cs ? cs->iSize : 0;
+	// only 32-bit code: KSop64AliasBase + x is also where 64-bit ROM code lives (0x180000000+), so a truncated 64-bit
+	// function pointer that reached 32-bit code lands in a 64-bit module -- never A32 or Thumb
+	const TBool guestCode = cs && (cs->iAttr & KCodeSegAttSop64);
+	TBuf8<64> name;
+	if (cs)
+		name.Copy(cs->iRootName.Left(64));
 	DCodeSeg::Signal();
 	if (!cs || !size)
 		{
 		Kern::Printf("[sop64] no code segment at %08x", aGuest);
+		return NULL;
+		}
+	if (!guestCode)
+		{
+		Kern::Printf("[sop64] %08x is in %S, a 64-bit module (+%x): a truncated 64-bit pointer reached 32-bit code", aGuest,
+			&name, aGuest - base);
 		return NULL;
 		}
 	const TUint32 words = size / 4, units = aThumb ? 2 * words : words;
