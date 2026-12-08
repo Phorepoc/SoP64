@@ -960,7 +960,7 @@ void Translator::Vfp(uint32_t w)
 			}
 		return;
 		}
-	if ((w & 0x0FFF0FFFu) == 0x0EF10A10u)						// VMRS APSR_nzcv, FPSCR
+	if ((w & 0x0FFFFFFFu) == 0x0EF1FA10u)						// VMRS APSR_nzcv, FPSCR (Rt = 15)
 		{
 		e.Put(0x0E003C00u | (4u << 16) | (V31 << 5) | XS0);			// umov w16, v31.s[0]
 		e.MsrNzcv(XS0);
@@ -1025,9 +1025,11 @@ void Translator::Vfp(uint32_t w)
 			const unsigned acc = rd(27);
 			op3(0x1E200800u, V30 == out ? 29 : 30, n, m);			// tmp = n * m (v29 for singles: the result goes through v30)
 			const unsigned tmp = V30 == out ? 29 : 30;
-			if (opc1 == 0) op3(b6 ? 0x1E203800u : 0x1E202800u, out, acc, tmp);	// d +/- tmp
-			else if (!b6) op3(0x1E203800u, out, tmp, acc);			// VNMLS: tmp - d
-			else { op3(0x1E202800u, out, acc, tmp); op2(0x1E214000u, out, out); }	// VNMLA: -(d + tmp)
+			// A32 negates with FPNeg (a NaN's sign flips too) and then adds: VMLS = d + -tmp, VNMLS = -d + tmp,
+			// VNMLA = -d + -tmp (not -(d + tmp): the signs of zeros and NaNs differ)
+			if (b6) op2(0x1E214000u, tmp, tmp);					// VMLS / VNMLA: -tmp
+			if (opc1 == 1) { op2(0x1E214000u, out, acc); op3(0x1E202800u, out, out, tmp); }
+			else op3(0x1E202800u, out, acc, tmp);
 			break;
 			}
 		case 2: op3(b6 ? 0x1E208800u : 0x1E200800u, out, n, m); break;	// VMUL / VNMUL
