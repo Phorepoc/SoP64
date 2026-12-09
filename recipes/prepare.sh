@@ -33,10 +33,36 @@ fi
 if [ -z "${SOP64_IN_CONTAINER:-}" ] && ! { mkdir -p "$BUILD/sop64" && [ -w "$BUILD/sop64" ]; } 2>/dev/null; then
   ROOT="$(dirname "$HERE")"
   docker run --rm -v "$ROOT:$ROOT" -v "$BUILD:$BUILD" -v "$SRC:$SRC" -w "$HERE" -e PHOREPOC_BUILD="$BUILD" -e PHOREPOC_PDK \
+    -e PHOREPOC_CORE -e PHOREPOC_SYMBIAN -e PHOREPOC_ADAPTATIONS -e PHOREPOC_OS_ROOT ${PHOREPOC_SYMBIAN:+-v "$PHOREPOC_SYMBIAN:$PHOREPOC_SYMBIAN"} \
     -e SOP64_ARM="$SRC" -e SOP64_IN_CONTAINER=1 "${PHOREPOC_IMAGE:-ghcr.io/phorepoc/base:latest}" bash recipes/prepare.sh
   exit
 fi
 OUT="$BUILD/sop64"; rm -rf "$OUT"; mkdir -p "$OUT/bin32"
+# The executive's user side (euser, efsrv, hal) is not in a component tree (the 32-bit image recipe builds it, as the
+# board's "device" set): when SRC has none, build it here the way that recipe does -- the 32-bit kernel include shims
+# (genexec on the 2010 kernel's execs.txt) and pdk's device builders -- into a build folder of our own
+if [ ! -f "$SRC/device/euser.dll" ]; then
+  : "${PHOREPOC_SYMBIAN:?the 32-bit device set needs PHOREPOC_SYMBIAN (the sources)}"
+  KHS="$PHOREPOC_SYMBIAN/symbian-2010/oss.FCL.sf.os.kernelhwsrv"
+  DB="$BUILD/sop64-device"; KINC="$DB/kinc"; rm -rf "$DB"; mkdir -p "$KINC/kernel" "$DB/arm/device"
+  echo "#include \"$KHS/kernel/eka/include/heap_hybrid.h\"" > "$KINC/kernel/heap_hybrid.h"
+  echo "#include \"$KHS/halservices/hal/inc/hal_int.h\"" > "$KINC/kernel/hal_int.h"
+  SHIM="$DB/shim"; mkdir -p "$SHIM"
+  printf '#!/bin/sh\nargs=""\nfor a in "$@"; do case "$a" in -I-|-lang-c++) ;; *) args="$args $a";; esac; done\nexec g++ -E -x c++ $args\n' > "$SHIM/cpp"
+  chmod +x "$SHIM/cpp"
+  ( cd "$KHS/kernel/eka/kernel" && PATH="$SHIM:$PATH" perl genexec.pl -i execs.txt \
+      -e "$KINC/kernel/exec_enum.h" -u "$KINC/kernel/exec_user.h" -k "$KINC/kernel/exec_kernel.h" )
+  [ -n "${PHOREPOC_OS_ROOT:-}" ] || PHOREPOC_OS_ROOT="$(python3 "$PHOREPOC_PDK/tools/emitter/paths.py")"
+  # efsrv's sources include headers by other spellings (F32plugin.h): the case links, when the build tree has none yet
+  [ -d "$BUILD/casefix" ] || PHOREPOC_BUILD="$BUILD" python3 "$PHOREPOC_PDK/tools/casefix.py" oss.FCL.sf.os.kernelhwsrv > "$DB/casefix.log" 2>&1     || { echo "sop64: casefix failed:"; tail -n 5 "$DB/casefix.log"; exit 1; }
+  mkdir -p "$SRC/device"
+  for t in euser efsrv hal; do
+    PHOREPOC_KINC="$KINC" PHOREPOC_OS_ROOT="$PHOREPOC_OS_ROOT" PHOREPOC_ARCH=arm \
+      python3 "$PHOREPOC_PDK/tools/emitter/build_${t}_device.py" "$SRC/device/$t.dll" > "$DB/$t.log" 2>&1 \
+      || { echo "sop64: the 32-bit $t.dll did not build:"; tail -n 5 "$DB/$t.log"; exit 1; }
+  done
+  echo "sop64: the 32-bit euser, efsrv and hal built from source"
+fi
 # Variants: <name>_sop64.dll (core's SoP64 twins: the LP64 servers' shared layouts) wins over <name>_nga.dll (the NGA
 # twin: this set runs against the 64-bit image's NGA window server), which wins over <name>.dll; each is staged under
 # the plain name.
