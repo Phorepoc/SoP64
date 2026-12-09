@@ -16,17 +16,27 @@ set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${PHOREPOC_BUILD:-$HERE/../build}"
 export PHOREPOC_PDK="${PHOREPOC_PDK:-$HERE/../pdk}"
-OUT="$BUILD/sop64"; rm -rf "$OUT"; mkdir -p "$OUT/bin32"
 SRC="${SOP64_ARM:-}"
 if [ -z "$SRC" ]; then
+  # the published 32-bit core layer, taken out on the host (where docker is) into a folder of its own
   core="${SOP64_CORE:-${PHOREPOC_CORE_COMMIT:-}}"
   [ -z "$core" ] && [ -n "${PHOREPOC_CORE:-}" ] && core=$(git -C "$PHOREPOC_CORE" rev-parse HEAD 2>/dev/null || true)
   ref="ghcr.io/phorepoc/core-arm:${core:-main}"
-  SRC="$OUT/arm"; mkdir -p "$SRC/img" "$SRC/device"
+  TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+  SRC="$TMP/arm"; mkdir -p "$SRC/img" "$SRC/device"
   docker pull -q "$ref" >/dev/null
   id=$(docker create "$ref" true); docker cp "$id:/build/arm/img/." "$SRC/img/"; docker cp "$id:/build/arm/device/." "$SRC/device/"; docker rm "$id" >/dev/null
   echo "sop64: 32-bit images from $ref"
 fi
+# a build tree this user cannot write (a CI board build hands it to the toolchain container's user, root): the rest runs
+# in the toolchain image, like the other repositories' prepare recipes
+if [ -z "${SOP64_IN_CONTAINER:-}" ] && ! { mkdir -p "$BUILD/sop64" && [ -w "$BUILD/sop64" ]; } 2>/dev/null; then
+  ROOT="$(dirname "$HERE")"
+  docker run --rm -v "$ROOT:$ROOT" -v "$BUILD:$BUILD" -v "$SRC:$SRC" -w "$HERE" -e PHOREPOC_BUILD="$BUILD" -e PHOREPOC_PDK \
+    -e SOP64_ARM="$SRC" -e SOP64_IN_CONTAINER=1 "${PHOREPOC_IMAGE:-ghcr.io/phorepoc/base:latest}" bash recipes/prepare.sh
+  exit
+fi
+OUT="$BUILD/sop64"; rm -rf "$OUT"; mkdir -p "$OUT/bin32"
 # Variants: <name>_sop64.dll (core's SoP64 twins: the LP64 servers' shared layouts) wins over <name>_nga.dll (the NGA
 # twin: this set runs against the 64-bit image's NGA window server), which wins over <name>.dll; each is staged under
 # the plain name.
