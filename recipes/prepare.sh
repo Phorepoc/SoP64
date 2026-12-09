@@ -25,7 +25,7 @@ if [ -z "$SRC" ]; then
   TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
   SRC="$TMP/arm"; mkdir -p "$SRC/img" "$SRC/device"
   docker pull -q "$ref" >/dev/null
-  id=$(docker create "$ref" true); docker cp "$id:/build/arm/img/." "$SRC/img/"; docker cp "$id:/build/arm/device/." "$SRC/device/"; docker rm "$id" >/dev/null
+  id=$(docker create "$ref" true); docker cp "$id:/build/arm/img/." "$SRC/img/"; docker cp "$id:/build/arm/device/." "$SRC/device/" 2>/dev/null || true; docker rm "$id" >/dev/null
   echo "sop64: 32-bit images from $ref"
 fi
 # a build tree this user cannot write (a CI board build hands it to the toolchain container's user, root): the rest runs
