@@ -8,7 +8,9 @@ The 32-bit component build (the pdk emitter) writes a DLL's export table after t
 leaves the capabilities to rombuild (0 in the file) unless the mmp states them. SoP64 loads these images with the RAM loader, which expects:
   * the export table inside the code section, one text relocation per export (the layout of a RAM-loaded image);
   * the capabilities in the header: a RAM loader refuses a process whose DLLs do not cover its capabilities (-46).
-    An image's own capabilities are kept; an image with none gets all of them.
+    An EXE keeps its own capabilities (none = all of them). A DLL gets all of them: a DLL may not link a DLL with fewer
+    capabilities, so a DLL left to rombuild (none -> all: stdnew) refused one whose mmp states "All -TCB" (libc), and
+    every 32-bit app linking both failed (-5).
 The import section, the data section and its relocations are carried through unchanged; an exported variable (an
 export in the data section) gets a data relocation. Compressed images are refused.
 Needs PHOREPOC_PDK (the pdk checkout: tools/emitter/e32image.py).
@@ -106,9 +108,10 @@ def main(argv=None):
     out = bytearray(exports_in_code(img))
     caps = a.caps
     if caps is None:
-        # an image that states its capabilities (an EXE's mmp CAPABILITY) keeps them: raising an EXE to all
-        # capabilities makes every DLL it links fail the RAM loader's check (-46) unless that DLL has TCB too
-        caps = struct.unpack_from("<Q", img, 0x88)[0] or ALL_CAPS
+        # an EXE that states its capabilities (its mmp CAPABILITY) keeps them: raising an EXE to all capabilities needs
+        # TCB from every DLL it links. Every DLL gets all of them, so no DLL refuses another (or an EXE).
+        is_dll = struct.unpack_from("<I", img, 0)[0] == 0x10000079
+        caps = ALL_CAPS if is_dll else (struct.unpack_from("<Q", img, 0x88)[0] or ALL_CAPS)
     struct.pack_into("<Q", out, 0x88, caps)
     set_header_crc(out)
     open(a.dst, "wb").write(bytes(out))
