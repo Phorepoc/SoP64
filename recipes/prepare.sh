@@ -55,13 +55,14 @@ if [ ! -f "$SRC/device/euser.dll" ]; then
   [ -n "${PHOREPOC_OS_ROOT:-}" ] || PHOREPOC_OS_ROOT="$(python3 "$PHOREPOC_PDK/tools/emitter/paths.py")"
   # with adaptations set that root is the osview (they are in it): the builders get none, or paths.py layers them
   # over the view a second time ("is in two layers")
-  # efsrv's sources include headers by other spellings (F32plugin.h): the case links, when the build tree has none yet
-  [ -d "$BUILD/casefix" ] || PHOREPOC_BUILD="$BUILD" python3 "$PHOREPOC_PDK/tools/casefix.py" oss.FCL.sf.os.kernelhwsrv > "$DB/casefix.log" 2>&1     || { echo "sop64: casefix failed:"; tail -n 5 "$DB/casefix.log"; exit 1; }
+  # efsrv's sources include headers by other spellings (F32plugin.h): the case links, in this recipe's own build folder (a
+  # board build's casefix/ holds other packages' links only, and re-linking there could re-point its links)
+  PHOREPOC_BUILD="$DB" python3 "$PHOREPOC_PDK/tools/casefix.py" oss.FCL.sf.os.kernelhwsrv > "$DB/casefix.log" 2>&1 || { echo "sop64: casefix failed:"; tail -n 5 "$DB/casefix.log"; exit 1; }
   mkdir -p "$SRC/device"
   for t in euser efsrv hal; do
-    PHOREPOC_KINC="$KINC" PHOREPOC_OS_ROOT="$PHOREPOC_OS_ROOT" PHOREPOC_ADAPTATIONS= PHOREPOC_ARCH=arm \
+    PHOREPOC_KINC="$KINC" PHOREPOC_BUILD="$DB" PHOREPOC_OS_ROOT="$PHOREPOC_OS_ROOT" PHOREPOC_ADAPTATIONS= PHOREPOC_ARCH=arm \
       python3 "$PHOREPOC_PDK/tools/emitter/build_${t}_device.py" "$SRC/device/$t.dll" > "$DB/$t.log" 2>&1 \
-      || { echo "sop64: the 32-bit $t.dll did not build:"; tail -n 5 "$DB/$t.log"; exit 1; }
+      || { echo "sop64: the 32-bit $t.dll did not build:"; grep -m 5 "error" "$DB/$t.log" || tail -n 5 "$DB/$t.log"; exit 1; }
   done
   echo "sop64: the 32-bit euser, efsrv and hal built from source"
 fi
