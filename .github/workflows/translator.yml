@@ -10,7 +10,7 @@ jobs:
   differential:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -t sop64-xlate-test translator/test
       - run: docker run --rm -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh
       - run: docker run --rm -e GUEST_ARCH=armv5te -e GUEST_FPU=vfp -v "$PWD":/s sop64-xlate-test bash /s/translator/test/run.sh
