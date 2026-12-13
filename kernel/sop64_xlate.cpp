@@ -50,6 +50,9 @@ struct TSection
 	TBool iThumb;			// a code segment can have both: its A32 and its Thumb translation
 	TLinAddr iHost;			// the translation in the chunk
 	TLinAddr iTable;		// the dispatch table (a host byte offset per unit) in the chunk
+	TUint32 iHash;			// FNV-1a of the guest text it was made from
+	TBool iDead;			// its code segment was unmapped: kept (not looked up) until the same text maps there again
+	TBool iGenerated;		// made from generated code (in no code segment): may be written again after translation
 	TUint32 Unit() const { return iThumb ? 2 : 4; }
 	};
 
@@ -235,25 +238,28 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 		for (TInt i = 0; i < dead && i < KMaxDead; i++) { base[i] = aX.iDeadBase[i]; size[i] = aX.iDeadSize[i]; }
 		aX.iDead = 0;
 		NKern::FMSignal(&TheDeadLock);
-		TInt kept = 0;
+		// a dropped section stays in the table, dead: a DLL that is unloaded and loaded again (an MMF controller
+		// plug-in per sound, ECom plug-ins) maps the same text at the same address, and its translation is reused --
+		// re-translating it each time grew the chunk until it overflowed (Lines Deluxe: 175 MB, then phgl's 119 MB
+		// failed and the next transfer had no translation)
 		for (TInt i = 0; i < aX.iSections; i++)
 			{
-			const TSection& s = aX.iSection[i];
+			TSection& s = aX.iSection[i];
 			TBool gone = dead > KMaxDead;
 			for (TInt j = 0; !gone && j < dead; j++)
 				gone = s.iGuest < base[j] + size[j] && base[j] < s.iGuest + s.Unit() * s.iUnits;
-			if (gone)
-				Kern::Printf("[sop64] dropped the translation of %08x+%x (its code segment was unmapped)", s.iGuest,
-					s.Unit() * s.iUnits);
-			else
-				aX.iSection[kept++] = s;
+			if (gone && !s.iDead)
+				{
+				s.iDead = ETrue;
+				Kern::Printf("[sop64] dropped the translation of %08x+%x (its code segment was unmapped; kept for reuse)",
+					s.iGuest, s.Unit() * s.iUnits);
+				}
 			}
-		aX.iSections = kept;
 		}
 	for (TInt i = 0; i < aX.iSections; i++)
 		{
 		const TSection& s = aX.iSection[i];
-		if (!s.iThumb == !aThumb && aGuest - s.iGuest < s.Unit() * s.iUnits)
+		if (!s.iDead && !s.iThumb == !aThumb && aGuest - s.iGuest < s.Unit() * s.iUnits)
 			return &s;
 		}
 	if (aX.iSections == aX.iCapacity)
@@ -271,15 +277,44 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 	DCodeSeg::Wait();
 	// the kernel sees a 32-bit process's memory at KSop64AliasBase + x (kern_priv.h): code segments, user copies
 	DCodeSeg* cs = Kern::CodeSegFromAddress(KSop64AliasBase + aGuest, aP);
-	const TUint32 base = cs ? (TUint32)cs->iRunAddress : 0, size = cs ? cs->iSize : 0;
+	TUint32 base = cs ? (TUint32)cs->iRunAddress : 0, size = cs ? cs->iSize : 0;
 	// only 32-bit code: KSop64AliasBase + x is also where 64-bit ROM code lives (0x180000000+), so a truncated 64-bit
 	// function pointer that reached 32-bit code lands in a 64-bit module -- never A32 or Thumb
-	const TBool guestCode = cs && (cs->iAttr & KCodeSegAttSop64);
+	TBool guestCode = cs && (cs->iAttr & KCodeSegAttSop64);
 	TBuf8<64> name;
 	if (cs)
 		name.Copy(cs->iRootName.Left(64));
 	DCodeSeg::Signal();
-	if (!cs || !size)
+	TBool generated = EFalse;
+	if (!cs && aGuest < 0x80000000u)
+		{
+		// generated code: a launcher that unpacks its program into its own data and jumps there (Lonely Cat Games'
+		// MauMau_3.exe inflates app.bin to 0x402000, past its 8 KB code). The section = the run of readable pages
+		// from the target's page on (up to 2 MB); it is translated like a code segment. (Not yet dropped when the
+		// guest rewrites it: the launchers seen write once, then run.)
+		const TUint32 start = aGuest & ~0xFFFu;
+		TUint32 end = start;
+		// a page is taken when the guest can read it: AT S1E0R + PAR_EL1.F (a kernel read of an unmapped user page is a
+		// FATAL exception on this port -- Kern::KUSafeRead faulted at the first page past the data, boot 4665)
+		while (end - start < 0x200000u)
+			{
+			TUint64 par;
+			__asm__ __volatile__("at s1e0r, %1; isb; mrs %0, par_el1" : "=r"(par) : "r"((TUint64)KSop64AliasBase + end));
+			if (par & 1)
+				break;
+			end += 0x1000;
+			}
+		if (end != start)
+			{
+			base = start;
+			size = end - start;
+			guestCode = ETrue;
+			generated = ETrue;
+			name.Copy(_L8("generated code"));
+			Kern::Printf("[sop64] %08x is in no code segment: translating the generated code at %08x+%x", aGuest, base, size);
+			}
+		}
+	if (!size)
 		{
 		Kern::Printf("[sop64] no code segment at %08x", aGuest);
 		return NULL;
@@ -298,6 +333,7 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 	TUint8* buf = NULL;
 	DChunk* bufChunk = NULL;
 	sop64::XlateOut out;
+	TUint32 hash = 0;
 	TInt r = -1;
 	for (TInt attempt = 0; attempt < 4 && r == -1; attempt++, arenaBytes *= 2)
 		{
@@ -310,6 +346,24 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 			return NULL;
 			}
 		kumemget(buf, (const TAny*)(KSop64AliasBase + base), 4 * words);
+		if (attempt == 0)
+			{
+			hash = 2166136261u;
+			for (TUint32 k = 0; k < 4 * words; k++)
+				hash = (hash ^ buf[k]) * 16777619u;
+			for (TInt i = 0; i < aX.iSections; i++)
+				{
+				TSection& d = aX.iSection[i];
+				if (d.iDead && d.iGuest == base && d.iUnits == units && !d.iThumb == !aThumb && d.iHash == hash)
+					{
+					d.iDead = EFalse;
+					BufFree(buf, bufChunk);
+					Kern::Printf("[sop64] reused the translation of %08x+%x %s (the same text mapped again)", base, size,
+						aThumb ? "Thumb" : "A32");
+					return &d;
+					}
+				}
+			}
 		out = sop64::XlateOut();
 		out.trap = &Trap;
 		r = aThumb
@@ -331,6 +385,9 @@ const TSection* Section(TProcessXlate& aX, DProcess* aP, TUint32 aGuest, TBool a
 			s.iThumb = aThumb;
 			s.iHost = host;
 			s.iTable = host + bytes - 4 * units;
+			s.iHash = hash;
+			s.iGenerated = generated;
+			s.iDead = EFalse;
 			res = &s;
 			Kern::Printf("[sop64] translated %08x+%x %s -> %lx (%d host bytes, %d traps%s%s)", base, size,
 				aThumb ? "Thumb" : "A32", (unsigned long)host,
@@ -595,15 +652,35 @@ extern "C" void Sop64XlateCodeUnmapped(DProcess* aP, TUint32 aBase, TUint32 aSiz
 		}
 	}
 
-extern "C" void Sop64XlateTrap(SA64UserFrame* aF, TUint64 aEsr)
+// FNV-1a of guest text, as Translate hashes it (read through the alias in 4 KB pieces)
+static TUint32 GuestHash(TUint32 aBase, TUint32 aBytes)
+	{
+	TUint8 buf[1024];
+	TUint32 hash = 2166136261u;
+	for (TUint32 o = 0; o < aBytes; o += sizeof(buf))
+		{
+		const TUint32 n = aBytes - o < sizeof(buf) ? aBytes - o : sizeof(buf);
+		kumemget(buf, (const TAny*)(KSop64AliasBase + aBase + o), n);
+		for (TUint32 k = 0; k < n; k++)
+			hash = (hash ^ buf[k]) * 16777619u;
+		}
+	return hash;
+	}
+
+// ETrue = the thread goes on: the trap was in generated code (outside every code segment) that was written again
+// after it was translated without an IMB_Range for the new part -- Mau Mau's launcher translates its unpacked
+// program while still writing it. The section is dropped and the thread resumes at the new translation of the word.
+extern "C" TBool Sop64XlateTrap(SA64UserFrame* aF, TUint64 aEsr)
 	{
 	DProcess* p = TheCurrentThread->iOwningProcess;
 	const TLinAddr pc = (TLinAddr)aF->iElr;
 	const TUint32 idx = (TUint32)aEsr & 0xffffu;		// brk #<guest word index> (low 16 bits)
+	TBool resumed = EFalse;
+	TUint32 staleBase = 0, staleSize = 0, staleGuest = 0;
 	NKern::ThreadEnterCS();
 	Lock();
 	TProcessXlate* x = Find(p, EFalse);
-	for (TInt i = 0; x && i < x->iSections; i++)
+	for (TInt i = 0; x && i < x->iSections && !staleSize; i++)
 		{
 		const TSection& s = x->iSection[i];
 		if (pc < s.iHost || pc >= s.iTable)
@@ -624,9 +701,32 @@ extern "C" void Sop64XlateTrap(SA64UserFrame* aF, TUint64 aEsr)
 				kumemget(&word, (const TAny*)(KSop64AliasBase + g), 4);
 				Kern::Printf("[sop64] untranslated %s %08x at guest %08x (section %08x +%x)", s.iThumb ? "Thumb" : "A32",
 					s.iThumb ? (word & 0xffff) << 16 | word >> 16 : word, g | (s.iThumb ? 1 : 0), s.iGuest, g - s.iGuest);
+				const TUint32 bytes = s.Unit() * s.iUnits;
+				if (s.iGenerated && GuestHash(s.iGuest, bytes) != s.iHash)
+					{
+					staleBase = s.iGuest; staleSize = bytes; staleGuest = g | (s.iThumb ? 1 : 0);
+					}
+				break;
 				}
 			}
 		}
 	Unlock();
+	if (staleSize)
+		{
+		// dropped at the next lookup (the queue also clears the trampoline cache entries over it); the lookup below
+		// makes the new translation from the text as it is now (a dead section with the same hash would be revived)
+		Sop64XlateCodeUnmapped(p, staleBase, staleSize);
+		Lock();
+		const TLinAddr h = HostOf(*x, p, staleGuest);
+		Unlock();
+		if (h)
+			{
+			Kern::Printf("[sop64] generated code %08x+%x changed after its translation: translated again, resuming at %08x",
+				staleBase, staleSize, staleGuest);
+			aF->iElr = h;
+			resumed = ETrue;
+			}
+		}
 	NKern::ThreadLeaveCS();
+	return resumed;
 	}
