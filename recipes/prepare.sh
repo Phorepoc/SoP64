@@ -36,11 +36,12 @@ if [ -z "${SOP64_IN_CONTAINER:-}" ] && [ -f "$SRC/img/phgl.dll" ] && [ "$(wc -c 
   MESA=$(echo "${PHOREPOC_RECIPE_REPOS:-${PHOREPOC_ADAPTATIONS:-}}" | tr : '\n' | grep '/mesa-symbian$' | head -n 1 || true)
   if [ -n "$MESA" ] && command -v phe >/dev/null 2>&1; then
     MROOT="$(dirname "$MESA")"
+    GLLOG=$(mktemp -d)   # the logs: a CI build tree is root-owned here (the board job hands it to the toolchain user)
     docker run --rm -v "$MROOT:$MROOT" -v "$BUILD:$BUILD" -w "$MESA" -e PHOREPOC_BUILD="$BUILD" -e PHOREPOC_CORE -e PHOREPOC_PDK \
-      -e PHOREPOC_ARCH=arm ghcr.io/phorepoc/mesa bash build.sh > "$BUILD/sop64-mesa-arm.log" 2>&1 \
-      || { echo "sop64: Mesa for ARM failed:"; tail -n 5 "$BUILD/sop64-mesa-arm.log"; exit 1; }
-    PHOREPOC_ARCH=arm phe component build -arch arm $GL32 > "$BUILD/sop64-gl32.log" 2>&1 \
-      || { echo "sop64: the 32-bit GL set failed:"; tail -n 5 "$BUILD/sop64-gl32.log"; exit 1; }
+      -e PHOREPOC_ARCH=arm ghcr.io/phorepoc/mesa bash build.sh > "$GLLOG/sop64-mesa-arm.log" 2>&1 \
+      || { echo "sop64: Mesa for ARM failed:"; tail -n 5 "$GLLOG/sop64-mesa-arm.log"; exit 1; }
+    PHOREPOC_ARCH=arm phe component build -arch arm $GL32 > "$GLLOG/sop64-gl32.log" 2>&1 \
+      || { echo "sop64: the 32-bit GL set failed:"; tail -n 5 "$GLLOG/sop64-gl32.log"; exit 1; }
     for f in phgl.dll libEGL.dll libGLESv2.dll libGLESv1_CM.dll libGLES_CM.dll; do cp "$BUILD/arm/img/$f" "$SRC/img/$f"; done
     echo "sop64: 32-bit GL set built with Mesa ($(wc -c < "$SRC/img/phgl.dll") B phgl.dll)"
   else
