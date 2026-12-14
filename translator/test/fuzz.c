@@ -51,12 +51,15 @@ static unsigned Gen(unsigned* w)
 			{
 			const unsigned x = Reg(), t = (x + 1 + Pick(11)) % 12, l = Pick(2), u = Pick(2) << 23;
 			w[n++] = 0xE200003Cu | (x << 16) | (x << 12);	/* and rx, rx, #0x3c: a small index */
-			switch (Pick(4))
+			switch (Pick(5))
 				{
 			case 0: { const unsigned b = Pick(2), sh = b ? 0 : Pick(2);			/* LDR/STR(B) [lr, +-rx, lsl #0/1] */
 				w[n++] = c | 0x07000000u | u | (b << 22) | (l << 20) | (14u << 16) | (t << 12) | (sh << 7) | x; break; }
 			case 1: { const unsigned sh = l ? 1 + Pick(3) : 1;					/* LDRH/STRH/LDRSB/LDRSH [lr, +-rx] */
 				w[n++] = c | 0x01000090u | u | (l << 20) | (14u << 16) | (t << 12) | (sh << 5) | x; break; }
+			case 4: { const unsigned sh = l ? 1 + Pick(3) : 1, pw = Pick(3), off = 2 * Pick(32);	/* LDRH.. [lr, #+-imm8] / ]! / ], #imm */
+				const unsigned pb = pw == 2 ? 0 : 1u << 24, wb = pw == 1 ? 1u << 21 : 0;
+				w[n++] = c | 0x00400090u | pb | wb | u | (l << 20) | (14u << 16) | (t << 12) | ((off >> 4) << 8) | (sh << 5) | (off & 0xF); break; }
 			case 2:											/* LDR/STR [lr, #+-imm]! (word) */
 				w[n++] = c | 0x05200000u | u | (l << 20) | (14u << 16) | (t << 12) | (4 * Pick(16)); break;
 			default:										/* LDR/STR(B) [lr], #+-imm */
