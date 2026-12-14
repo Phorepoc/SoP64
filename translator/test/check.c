@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef REF
-unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_tstpc(), f_addpc(), f_shc(), f_v7(), f_fp(), f_fsum(), f_dsum(), f_atomic(), f_dsp(), f_vmov2(), f_par(), f_sel();
+unsigned f_sum(), f_max(), f_sgn(), f_mix(), f_strlen(), f_copy(), f_bits(), f_hsum(), f_sumsq(), f_fib(), f_sw(), f_div(), f_mul64(), f_smul64(), f_mac64(), f_ll(), f_vsh(), f_clz(), f_tstpc(), f_addpc(), f_shc(), f_v7(), f_fp(), f_fsum(), f_dsum(), f_atomic(), f_dsp(), f_vmov2(), f_par(), f_sel(), f_ldmb0(), f_ldmb2(), f_ldmb3(), f_stmb();
 typedef unsigned (*U3)(unsigned, unsigned, unsigned);
 #define CALL(f, a, b, c) (((U3)(void*)f)((unsigned)(a), (unsigned)(b), (unsigned)(c)))
 static char* low(unsigned n) { static char m[1 << 16]; (void)n; return m; }
@@ -111,6 +111,10 @@ int main()
 		}
 	for (unsigned i = 0; i < 7; i++) printf("sgn %u = %u bits %u\n", i, CALL(f_sgn, xs[i], 0, 0), CALL(f_bits, xs[i], 0, 0));
 	printf("sum = %u\n", CALL(f_sum, v, 64, 0));
+	printf("ldmb0 = %u\n", CALL(f_ldmb0, v, 1, 2));
+	printf("ldmb2 = %u\n", CALL(f_ldmb2, 1, 2, v));
+	printf("ldmb3 = %u\n", CALL(f_ldmb3, 1, 2, v));
+	printf("stmb = %u\n", CALL(f_stmb, d + 40, 5, 6));
 	printf("strlen = %u\n", CALL(f_strlen, s, 0, 0));
 	CALL(f_copy, d, v, 20); printf("copy = %u %u\n", d[0], d[19]);
 	printf("hsum = %u\n", CALL(f_hsum, h, 16, 0));

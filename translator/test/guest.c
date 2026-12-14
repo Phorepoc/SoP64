@@ -178,3 +178,14 @@ unsigned f_sel(unsigned a, unsigned b, unsigned k)
 	return a ^ b ^ k;
 #endif
 	}
+
+/* LDM with its base in the register list (no writeback: the base loads its memory word, every load uses the old base),
+   first, in the middle and last; STM storing its own base (the value before the store). GCC's struct copies emit these. */
+__attribute__((naked)) unsigned f_ldmb0(const unsigned* p, unsigned x, unsigned y)
+{ __asm__("ldm r0, {r0, r1, r2, r3}\n add r0, r0, r1\n eor r0, r0, r2, lsl #3\n add r0, r0, r3, lsl #7\n bx lr"); }
+__attribute__((naked)) unsigned f_ldmb2(unsigned x, unsigned y, const unsigned* p)
+{ __asm__("ldm r2, {r0, r1, r2, r3}\n add r0, r0, r1\n eor r0, r0, r2, lsl #3\n add r0, r0, r3, lsl #7\n bx lr"); }
+__attribute__((naked)) unsigned f_ldmb3(unsigned x, unsigned y, const unsigned* p)
+{ __asm__("mov r3, r2\n ldmib r3, {r0, r1, r2, r3}\n add r0, r0, r1\n eor r0, r0, r2, lsl #3\n add r0, r0, r3, lsl #7\n bx lr"); }
+__attribute__((naked)) unsigned f_stmb(unsigned* p, unsigned x, unsigned y)
+{ __asm__("push {r4}\n mov r4, r0\n mov r3, #77\n stm r0, {r0, r1, r2, r3}\n ldr r0, [r4]\n sub r0, r0, r4\n ldr r1, [r4, #4]\n add r0, r0, r1\n ldr r1, [r4, #12]\n add r0, r0, r1\n pop {r4}\n bx lr"); }
