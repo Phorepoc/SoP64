@@ -53,7 +53,8 @@ static unsigned Gen(unsigned* w)
 			w[n++] = 0xE200003Cu | (x << 16) | (x << 12);	/* and rx, rx, #0x3c: a small index */
 			switch (Pick(5))
 				{
-			case 0: { const unsigned b = Pick(2), sh = b ? 0 : Pick(2);			/* LDR/STR(B) [lr, +-rx, lsl #0/1] */
+			case 0: { const unsigned b = Pick(2), sh = Pick(6);			/* LDR/STR(B) [lr, +-rx, lsl #0-5] */
+				if (sh >= 2) w[n++] = 0xE2000007u | (x << 16) | (x << 12);	/* and rx, rx, #7: (rx << 5) stays in the scratch */
 				w[n++] = c | 0x07000000u | u | (b << 22) | (l << 20) | (14u << 16) | (t << 12) | (sh << 7) | x; break; }
 			case 1: { const unsigned sh = l ? 1 + Pick(3) : 1;					/* LDRH/STRH/LDRSB/LDRSH [lr, +-rx] */
 				w[n++] = c | 0x01000090u | u | (l << 20) | (14u << 16) | (t << 12) | (sh << 5) | x; break; }
