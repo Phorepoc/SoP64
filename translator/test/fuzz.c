@@ -74,7 +74,8 @@ static unsigned Gen(unsigned* w)
 			if (Pick(2))
 				{
 				const unsigned list = (R() & 0xFFFu) | (1u << Pick(12));
-				w[n++] = c | 0x08000000u | (Pick(2) << 24) | (u << 23) | (Pick(2) << 20) | (14u << 16) | list;
+				w[n++] = c | 0x08000000u | (Pick(2) << 24) | (u << 23) | (Pick(2) << 21) | (Pick(2) << 20) | (14u << 16) | list;
+				w[n++] = 0xE28CEC02u;			/* add lr, r12, #0x200: writeback moved it */
 				}
 			else
 				{
