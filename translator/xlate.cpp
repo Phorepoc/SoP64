@@ -347,6 +347,32 @@ void Translator::DataProc(uint32_t w)
 	const bool s = (w >> 20) & 1;
 	const bool logical = op == 0 || op == 1 || op == 8 || op == 9 || op == 12 || op == 13 || op == 14 || op == 15;
 	const bool test = op >= 8 && op <= 11;
+	if (test && !s && (w & 0x0F9000F0u) == 0x01000050u)		// QADD / QSUB / QDADD / QDSUB rd, rm, rn (Q is not kept)
+		{
+		const unsigned qop = (w >> 21) & 3, qd = R(d), qm = R(w & 0xF), qn = R(n);
+		// saturate the 64-bit x<r> to 32 bits in w<r> (tmp = a scratch); the guest flags are kept in x15
+		auto sat = [&](unsigned r, unsigned tmp)
+			{
+			e.MrsNzcv(XS2);
+			e.Put(0xEB20C000u | (r << 16) | (r << 5) | 31);					// cmp xr, wr, sxtw
+			e.Put(0x9340FC00u | (63u << 16) | (r << 5) | tmp);				// asr xtmp, xr, #63
+			e.Put(0x52007800u | (tmp << 5) | tmp);							// eor wtmp, wtmp, #0x7fffffff
+			e.Put(0x1A800000u | (tmp << 16) | (r << 5) | r);				// csel wr, wr, wtmp, eq
+			e.MsrNzcv(XS2);
+			};
+		e.Put(0x93407C00u | (qn << 5) | XS1);								// sxtw x17, wn
+		if (qop & 2)														// the doubling forms: sat(2 * Rn) first
+			{
+			e.Put(0x8B000000u | (XS1 << 16) | (XS1 << 5) | XS1);			// add x17, x17, x17
+			sat(XS1, XS0);
+			e.Put(0x93407C00u | (XS1 << 5) | XS1);							// sxtw x17, w17
+			}
+		e.Put(0x93407C00u | (qm << 5) | XS0);								// sxtw x16, wm
+		e.Put(((qop & 1) ? 0xCB000000u : 0x8B000000u) | (XS1 << 16) | (XS0 << 5) | XS0);	// add/sub x16, x16, x17
+		sat(XS0, XS1);
+		e.Logical(1, false, qd, ZR, XS0, 0, 0);							// mov wd, w16
+		return;
+		}
 	if (test && !s) Bad("miscellaneous instruction (MRS/MSR/...)");
 	if (d == 15 && !test)
 		{
@@ -747,6 +773,23 @@ void Translator::One(uint32_t w)
 		default: Bad("extend (reserved op)");
 			}
 		if (n != 15 && !pair) e.AddSubReg(false, false, dd, n, XS0, 0, 0);		// the A forms: + Rn
+		}
+	else if ((w & 0x0FF00030u) == 0x06800010u)				// PKHBT rd, rn, rm, lsl #imm / PKHTB rd, rn, rm, asr #imm
+		{
+		const unsigned d = R((w >> 12) & 0xF), n = R((w >> 16) & 0xF), m = R(w & 0xF), imm = (w >> 7) & 0x1F;
+		if (!((w >> 6) & 1))
+			{
+			if (imm) e.Put(0x53000000u | (((32 - imm) & 31) << 16) | ((31 - imm) << 10) | (m << 5) | XS0);	// lsl w16, wm, #imm
+			else e.Logical(1, false, XS0, ZR, m, 0, 0);					// mov w16, wm
+			e.Put(0x33003C00u | (n << 5) | XS0);							// bfxil w16, wn, #0, #16
+			}
+		else
+			{
+			e.Put(0x13007C00u | ((imm ? imm : 31) << 16) | (m << 5) | XS1);	// asr w17, wm, #imm (#0 = #32: the same low half as #31)
+			e.Put(0x12103C00u | (n << 5) | XS0);							// and w16, wn, #0xffff0000
+			e.Put(0x33003C00u | (XS1 << 5) | XS0);							// bfxil w16, w17, #0, #16
+			}
+		e.Logical(1, false, d, ZR, XS0, 0, 0);								// mov wd, w16
 		}
 	else if ((w & 0x0FF00010u) == 0x07500010u && ((w >> 6) & 3) != 1 && ((w >> 6) & 3) != 2)	// SMMUL / SMMLA / SMMLS {R}
 		{
