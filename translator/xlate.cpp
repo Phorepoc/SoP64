@@ -748,6 +748,25 @@ void Translator::One(uint32_t w)
 			}
 		if (n != 15 && !pair) e.AddSubReg(false, false, dd, n, XS0, 0, 0);		// the A forms: + Rn
 		}
+	else if ((w & 0x0FF00010u) == 0x07500010u && ((w >> 6) & 3) != 1 && ((w >> 6) & 3) != 2)	// SMMUL / SMMLA / SMMLS {R}
+		{
+		// the top word of a signed 32x32 product: SMMLA adds it to Ra:0, SMMLS subtracts it from Ra:0, R rounds (+2^31)
+		const unsigned d = R((w >> 16) & 0xF), a = (w >> 12) & 0xF, m = R((w >> 8) & 0xF), n = R(w & 0xF);
+		const bool sub = ((w >> 6) & 3) == 3, round = (w >> 5) & 1;
+		if (sub && a == 15) Bad("SMMLS with Ra = pc");
+		e.Put(0x9B207C00u | (m << 16) | (n << 5) | XS0);				// smull x16, wn, wm
+		if (a != 15)
+			{
+			e.Put(0xD3607C00u | (R(a) << 5) | XS1);					// lsl x17, xa, #32
+			e.Put((sub ? 0xCB000000u : 0x8B000000u) | (XS0 << 16) | (XS1 << 5) | XS0);	// add/sub x16, x17, x16
+			}
+		if (round)
+			{
+			e.Put(0x52B00000u | XS2);								// mov w15, #0x80000000
+			e.Put(0x8B000000u | (XS2 << 16) | (XS0 << 5) | XS0);		// add x16, x16, x15
+			}
+		e.Put(0xD360FC00u | (XS0 << 5) | d);							// lsr xd, x16, #32
+		}
 	else if ((w & 0x0FA00070u) == 0x07A00050u)				// SBFX / UBFX
 		{
 		const unsigned d = R((w >> 12) & 0xF), n = R(w & 0xF), lsb = (w >> 7) & 0x1F, wm1 = (w >> 16) & 0x1F;
