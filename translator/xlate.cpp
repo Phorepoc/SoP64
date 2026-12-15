@@ -708,7 +708,7 @@ void Translator::One(uint32_t w)
 		{
 		const unsigned op = (w >> 20) & 7, n = (w >> 16) & 0xF, m = R(w & 0xF), rot = ((w >> 10) & 3) * 8;
 		const unsigned d = n == 15 ? R((w >> 12) & 0xF) : XS0, dd = R((w >> 12) & 0xF);
-		unsigned src = m;
+		unsigned src = m; bool pair = false;
 		if (rot) { e.Put(0x13800000u | (m << 16) | (rot << 10) | (m << 5) | XS0); src = XS0; }	// ror w16, wm, #rot
 		switch (op)
 			{
@@ -716,9 +716,37 @@ void Translator::One(uint32_t w)
 		case 3: e.Put(0x13003C00u | (src << 5) | d); break;			// sxth
 		case 6: e.Put(0x53001C00u | (src << 5) | d); break;			// uxtb
 		case 7: e.Put(0x53003C00u | (src << 5) | d); break;			// uxth
-		default: Bad("extend of a pair (SXTB16/UXTB16)");
+		case 0: case 4:												// SXTB16 / UXTB16: bytes 0 and 2 -> two halfwords
+			{
+			// w17 = the low half (bits 31:16 zero), w16 = the high half (bits 15:0 zero); src may be w16
+			if (op == 4)
+				{
+				e.Put(0x12001C00u | (src << 5) | XS1);					// and w17, wsrc, #0xff
+				e.Put(0x12101C00u | (src << 5) | XS0);					// and w16, wsrc, #0x00ff0000
+				}
+			else
+				{
+				e.Put(0x13001C00u | (src << 5) | XS1);					// sxtb w17, wsrc
+				e.Put(0x12003C00u | (XS1 << 5) | XS1);					// and w17, w17, #0xffff
+				e.Put(0x13005C00u | (16u << 16) | (src << 5) | XS0);		// sbfx w16, wsrc, #16, #8
+				e.Put(0x53003C00u | (16u << 16) | (XS0 << 5) | XS0);		// lsl w16, w16, #16
+				}
+			if (n != 15)												// SXTAB16 / UXTAB16: halfword adds, no carry between them
+				{
+				e.AddSubReg(false, false, XS1, n, XS1, 0, 0);				// w17 = Rn + low (bits 15:0 right)
+				e.Put(0x12103C00u | (n << 5) | XS2);						// and w15, wn, #0xffff0000
+				e.AddSubReg(false, false, XS0, XS2, XS0, 0, 0);			// w16 = Rn.hi + high (bits 15:0 zero)
+				e.Put(0x33003C00u | (XS1 << 5) | XS0);					// bfxil w16, w17, #0, #16
+				e.Logical(1, false, dd, ZR, XS0, 0, 0);					// mov wd, w16
+				}
+			else
+				e.Logical(1, false, dd, XS0, XS1, 0, 0);					// orr wd, w16, w17
+			pair = true;
+			break;
 			}
-		if (n != 15) e.AddSubReg(false, false, dd, n, XS0, 0, 0);		// the A forms: + Rn
+		default: Bad("extend (reserved op)");
+			}
+		if (n != 15 && !pair) e.AddSubReg(false, false, dd, n, XS0, 0, 0);		// the A forms: + Rn
 		}
 	else if ((w & 0x0FA00070u) == 0x07A00050u)				// SBFX / UBFX
 		{
