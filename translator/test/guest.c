@@ -181,6 +181,7 @@ unsigned f_sel(unsigned a, unsigned b, unsigned k)
 
 /* LDM with its base in the register list (no writeback: the base loads its memory word, every load uses the old base),
    first, in the middle and last; STM storing its own base (the value before the store). GCC's struct copies emit these. */
+#if !defined(__thumb__)
 __attribute__((naked)) unsigned f_ldmb0(const unsigned* p, unsigned x, unsigned y)
 { __asm__("ldm r0, {r0, r1, r2, r3}\n add r0, r0, r1\n eor r0, r0, r2, lsl #3\n add r0, r0, r3, lsl #7\n bx lr"); }
 __attribute__((naked)) unsigned f_ldmb2(unsigned x, unsigned y, const unsigned* p)
@@ -189,3 +190,13 @@ __attribute__((naked)) unsigned f_ldmb3(unsigned x, unsigned y, const unsigned* 
 { __asm__("mov r3, r2\n ldmib r3, {r0, r1, r2, r3}\n add r0, r0, r1\n eor r0, r0, r2, lsl #3\n add r0, r0, r3, lsl #7\n bx lr"); }
 __attribute__((naked)) unsigned f_stmb(unsigned* p, unsigned x, unsigned y)
 { __asm__("push {r4}\n mov r4, r0\n mov r3, #77\n stm r0, {r0, r1, r2, r3}\n ldr r0, [r4]\n sub r0, r0, r4\n ldr r1, [r4, #4]\n add r0, r0, r1\n ldr r1, [r4, #12]\n add r0, r0, r1\n pop {r4}\n bx lr"); }
+#else	/* Thumb-1 has no LDMIB and no shifted operands: the same results in C (the Thumb guest still runs them) */
+unsigned f_ldmb0(const unsigned* p, unsigned x, unsigned y)
+{ return ((p[0] + p[1]) ^ (p[2] << 3)) + (p[3] << 7); }
+unsigned f_ldmb2(unsigned x, unsigned y, const unsigned* p)
+{ return ((p[0] + p[1]) ^ (p[2] << 3)) + (p[3] << 7); }
+unsigned f_ldmb3(unsigned x, unsigned y, const unsigned* p)
+{ return ((p[1] + p[2]) ^ (p[3] << 3)) + (p[4] << 7); }
+unsigned f_stmb(unsigned* p, unsigned x, unsigned y)
+{ p[0] = (unsigned)p; p[1] = x; p[2] = y; p[3] = 77; return p[0] - (unsigned)p + p[1] + p[3]; }
+#endif
